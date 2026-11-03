@@ -320,7 +320,8 @@ class PauseResumeTests(unittest.TestCase):
             saved = {'status': 'running', 'iterations_completed': 1, 'rounds': [{'iteration': 1}]}
             agent_app.write_result_json(result_file, saved)
             notices = []
-            panel = SimpleNamespace(set_tuning_active=lambda active: None, _append_notice=notices.append)
+            panel = SimpleNamespace(set_tuning_active=lambda active: None,
+                append_chat_for_project=lambda role, text, project: notices.append((text, project)))
             window = SimpleNamespace(right_panel=lambda: SimpleNamespace(main_program_panel=panel),
                                      get_current_project_json_path=lambda: str(project))
             with patch('ui_main.write_result_json', wraps=agent_app.write_result_json) as write:
@@ -423,15 +424,25 @@ class PauseResumeTests(unittest.TestCase):
             MainWindow.stop_agent_optimization(window)
             self.assertEqual(json.loads(marker.read_text())['round'], 2, 'A stop retry must keep the paused round')
 
-    def test_history_cannot_switch_project_while_task_is_running(self):
-        messages = []
-        panel = SimpleNamespace(_assistant_busy=lambda: True, _stopping=False,
-                                _append_notice=messages.append)
-        window = SimpleNamespace(current_project_json_path='original',
-            right_panel=lambda: SimpleNamespace(main_program_panel=panel))
-        MainWindow._on_history_project_opened(window, Path('unopened.json'))
-        self.assertEqual(window.current_project_json_path, 'original')
-        self.assertEqual(len(messages), 1)
+    def test_history_can_switch_project_without_replacing_running_task(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / 'other.json'
+            project.write_text('{}', encoding='utf-8')
+            task = object()
+            calls = []
+            window = SimpleNamespace(current_project_json_path='original',
+                _competition_process=task, _competition_project_json_path='original',
+                action_network_config=SimpleNamespace(setEnabled=lambda value: None),
+                open_project_dir_button=SimpleNamespace(setEnabled=lambda value: None),
+                _refresh_project_panels=lambda: calls.append('refresh'),
+                _load_panel_data=lambda: calls.append('load'),
+                history_panel=SimpleNamespace(refresh=lambda: None))
+            with patch('ui_main.add_to_history'):
+                MainWindow._on_history_project_opened(window, project)
+            self.assertEqual(window.current_project_json_path, project)
+            self.assertIs(window._competition_process, task)
+            self.assertEqual(window._competition_project_json_path, 'original')
+            self.assertEqual(calls, ['refresh', 'load'])
 
     def test_resume_optimization_does_not_regenerate_completed_sources(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
@@ -583,7 +594,7 @@ class PauseResumeTests(unittest.TestCase):
             child_handle = None
             try:
                 deadline = time.monotonic() + 5
-                while not pid_file.exists() and time.monotonic() < deadline:
+                while (not pid_file.exists() or not pid_file.read_text().strip()) and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(pid_file.exists())
                 child_handle = kernel.OpenProcess(0x1001, False, int(pid_file.read_text()))

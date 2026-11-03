@@ -486,7 +486,7 @@ def generate_paras(template_text: str, mech_mode: str) -> str:
             "#define POS_KI 1.0f\n",
             "\n",
             "#define VEL_KP 6.0f\n",
-            "#define VEL_KI 30.0f\n",
+            "#define VEL_KI 1.0f\n",
             "\n",
             "// Current loop: factors on the GMP auto-tuned PI gains (1.0 = auto-tuned)\n",
             "#define CUR_KP_SCALE 1.0f\n",

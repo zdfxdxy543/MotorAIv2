@@ -102,7 +102,7 @@ class HistoryProjectTests(unittest.TestCase):
     def test_delete_recycles_exact_folder_and_clears_loaded_project(self):
         calls = []
         network = Mock()
-        window = SimpleNamespace(current_project_json_path=self.projects[0], action_network_config=network,
+        window = SimpleNamespace(current_project_json_path=self.projects[0], action_network_config=network, open_project_dir_button=Mock(),
             get_current_project_json_path=lambda: window.current_project_json_path,
             _refresh_project_panels=lambda: calls.append('refresh'), _load_panel_data=lambda: calls.append('reload'))
         self.panel._on_project_deleted = lambda path: MainWindow._on_history_project_deleted(window, path)
@@ -133,7 +133,8 @@ class HistoryProjectTests(unittest.TestCase):
         self.assertEqual(calls, ['refresh', 'reload'])
 
     def test_running_project_cannot_be_deleted_and_other_project_is_allowed(self):
-        panel = SimpleNamespace(_assistant_busy=lambda: True, _stopping=False)
+        panel = SimpleNamespace(_assistant_busy=lambda: True, _stopping=False,
+                                chat_worker=None, route_worker=None, program_worker=None, requirement_panel=None)
         window = SimpleNamespace(get_current_project_json_path=lambda: self.projects[0],
             right_panel=lambda: SimpleNamespace(main_program_panel=panel))
         self.panel._can_delete_project = lambda path: MainWindow._can_delete_history_project(window, path)

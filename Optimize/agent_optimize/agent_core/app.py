@@ -19,8 +19,14 @@ from .tools import (
     register_parameter_edit_tools,
     register_optimization_tools,
 )
-from .tools.optimization import validate_tuning_policy_coverage
+from .tools.optimization import OptimizationTools, validate_tuning_policy_coverage
 from .parameters.parameter_header_editor import ParameterHeaderError, read_tunable_parameters
+from .parameters.parameter_history import (
+    ParameterHistoryError,
+    append_optimization_history,
+    build_history_record,
+    read_optimization_history,
+)
 
 
 def _infer_parameter_range(name: str, current_value: float) -> dict[str, Any]:
@@ -570,6 +576,57 @@ def _build_iteration_prompt(
     )
 
 
+def _append_final_history_record(
+    ctx: ProjectContext,
+    job_file: Path,
+    job: Dict[str, Any],
+    header_path: Path | None,
+) -> None:
+    """Append a final evaluation record to optimization_history.jsonl.
+
+    When the last iteration only runs ``run_one_tuning_iteration`` (no
+    ``apply_parameter_update_and_record``), the final evaluation result is
+    never captured in the history.  This writes a terminal record so that
+    the on-disk evaluation_result.json and the history stay consistent.
+    """
+    if header_path is None or not header_path.exists():
+        return
+
+    snapshot = ctx.automation().get('_last_tuning_evaluation')
+    if not isinstance(snapshot, dict) or not snapshot.get('simulation_success'):
+        return
+    history_path = OptimizationTools(ctx)._optimization_history_path()
+    evaluation_result = snapshot.get('evaluation_result')
+    if not evaluation_result:
+        return
+
+    try:
+        current_params = read_tunable_parameters(header_path)
+    except (ParameterHeaderError, OSError):
+        current_params = {}
+
+    record = build_history_record(
+        parameters_before=dict(snapshot['parameters']),
+        parameters_after=dict(current_params),
+        evaluation_result=evaluation_result,
+        agent_reason="最终迭代评估；parameters_before 为实际仿真参数，parameters_after 为当前保留参数。",
+        simulation_success=True,
+        parameter_updates={},
+        extra={"is_final": True},
+    )
+
+    try:
+        latest = read_optimization_history(history_path, limit=1)
+        if latest and latest[0].get('is_final') and all(
+            latest[0].get(key) == record.get(key)
+            for key in ('parameters_before', 'parameters_after', 'evaluation_result')
+        ):
+            return
+        append_optimization_history(history_path, record)
+    except (ParameterHistoryError, OSError):
+        pass  # 写入失败不阻塞主流程
+
+
 def run_headless_job(
     job_file: Path,
     llm: LLMClient,
@@ -795,6 +852,7 @@ def run_headless_job(
             if stop_condition_met(latest_evaluation, stop_conditions):
                 result["status"] = "stopped_by_success"
                 result["stop_reason"] = "stop_conditions_met"
+                _append_final_history_record(ctx, job_file, job, header_path)
                 write_result_json(result_file, result)
                 print(f"[headless] stop conditions met after iteration {iteration}")
                 return 0
@@ -804,6 +862,14 @@ def run_headless_job(
         result["status"] = "completed"
         result["stop_reason"] = "max_iterations_reached"
         result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
+
+        # ── 追加最终评估记录到 optimization_history ──────────────────
+        # 最后一轮迭代只调 run_one_tuning_iteration（不调 apply），
+        # 因此最后一次仿真的结果没有写入 history。这里补一条记录，
+        # 确保 evaluation_result.json 的分数和 history 最后一条一致。
+        _append_final_history_record(ctx, job_file, job, header_path)
+        # ───────────────────────────────────────────────────────────────
+
         write_result_json(result_file, result)
         print(f"[headless] completed {max_iterations} iteration(s). result={result_file}")
         return 0

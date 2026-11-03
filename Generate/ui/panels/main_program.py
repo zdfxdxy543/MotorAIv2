@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QDateTime, QSize, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QMovie
+from contextlib import contextmanager
 import json
 from pathlib import Path
 
@@ -45,8 +46,10 @@ from Competition.competition_workspace import (
     candidate_design_profile,
     candidate_llm_temperature,
     configure_candidate_optimize,
+    detect_controller_method,
     discover_candidate_dirs,
     sync_candidate_profiles_from_common,
+    write_candidate_profiles,
     write_candidate_generation_context,
     write_common_requirement_snapshot,
 )
@@ -455,25 +458,46 @@ class IntentConfirmCard(QFrame):
         self.cancel_btn.setObjectName('ghostButton')
         self.cancel_btn.setStyleSheet(ghost_button_qss())
 
-        self.confirm_btn.clicked.connect(lambda: self._resolve(self._on_confirm))
+        self.resolution_label = QLabel()
+        self.resolution_label.setStyleSheet(
+            f'color:{current_theme().muted};font-weight:600;'
+        )
+        self.resolution_label.hide()
+
+        self.confirm_btn.clicked.connect(
+            lambda: self._resolve(self._on_confirm, f'已选择：{confirm_label}')
+        )
         if alternative_label:
-            self.alternative_btn.clicked.connect(lambda: self._resolve(self._on_alternative))
-        self.cancel_btn.clicked.connect(lambda: self._resolve(self._on_cancel))
+            self.alternative_btn.clicked.connect(
+                lambda: self._resolve(
+                    self._on_alternative,
+                    f'已选择：{alternative_label}',
+                )
+            )
+        self.cancel_btn.clicked.connect(
+            lambda: self._resolve(self._on_cancel, '已取消')
+        )
 
         button_layout.addWidget(self.confirm_btn)
         if alternative_label:
             button_layout.addWidget(self.alternative_btn)
         button_layout.addWidget(self.cancel_btn)
         layout.addWidget(button_row)
+        layout.addWidget(self.resolution_label)
 
-    def _resolve(self, callback):
+    def _resolve(self, callback, resolution_text: str):
         if self._resolved:
             return
+        self.set_resolved(resolution_text)
+        if callable(callback):
+            callback()
+
+    def set_resolved(self, resolution_text: str):
         self._resolved = True
         for button in (self.confirm_btn, self.alternative_btn, self.cancel_btn):
             button.setEnabled(False)
-        if callable(callback):
-            callback()
+        self.resolution_label.setText(resolution_text)
+        self.resolution_label.show()
 
 
 class MainProgramPanel(QWidget):
@@ -484,6 +508,7 @@ class MainProgramPanel(QWidget):
         self.route_worker = None
         self.program_worker = None
         self._chat_task = None
+        self._callback_project_json_path = None
         self._pending_route_text = ''
         self._pending_program_text = ''
         self._program_requirement_before_refine = ''
@@ -498,6 +523,7 @@ class MainProgramPanel(QWidget):
         self._tuning_active = False
         self._stopping = False
         self._paused_operation = None
+        self._paused_project_json_path = None
         self._paused_text = ''
         self.input_mode = 'agent'
         self._workflow_steps = set()
@@ -824,6 +850,8 @@ class MainProgramPanel(QWidget):
         self._auto_start_tuning_if_ready(force=False)
 
     def _set_status_text(self, text: str):
+        if not self._project_context_is_current():
+            return
         self._status_text = text
 
     def _set_program_input_mode(self):
@@ -860,12 +888,13 @@ class MainProgramPanel(QWidget):
             '你是面向 loop-ids 生成系统的控制器需求完善助手。'
             '你的任务是把用户原始需求改写为可直接用于控制环路选择与程序生成的中文需求。'
             '控制结构、环路层级、控制方法、PWM 调制策略和候选方案侧重是 MotorAI 需要根据需求推断和设计的内容；'
-            '不要要求用户先指定速度环/位置环/电流环、pid/mit/smc、PWM 频率或具体控制结构。'
+            '不要要求用户先指定速度环/位置环/电流环、pid/ladrc、PWM 频率或具体控制结构。'
             '如果用户只给出应用场景或模糊目标，也要给出合理工程假设并继续整理需求。'
             '重点聚焦以下内容：'
             '1) 根据场景推断是否需要电流环（current_loop），并明确目标、约束、动态响应与可测量量；'
             '2) 根据场景推断机械环（mech_loop）的控制目标与结构层级（速度或位置）；'
-            '3) 根据目标自行选择机械环控制方法（pid/mit/smc）并写出选择依据；'
+            '3) 如果用户明确指定机械环控制方法，则保留该方法并写出依据；'
+            '如果用户没有指定，则说明首轮 candidate 将分别探索 pid 和 ladrc，不要替所有 candidate 选择同一种方法；'
             '4) 明确内外环关系、必要信号链路与关键性能指标。'
             '默认工程假设：吸尘器/风机/泵类驱动按高速 BLDC/PMSM 速度控制处理；'
             '伺服驱动按 PMSM 位置-速度-电流级联处理；电流环驱动按 PMSM FOC 电流环处理；'
@@ -884,20 +913,30 @@ class MainProgramPanel(QWidget):
 
     def _start_program_requirement_refinement(self, text: str, append_user: bool = True):
         self._pending_program_text = text
-        self._program_requirement_before_refine = self.current_requirement
+        project_is_current = self._project_context_is_current()
+        if project_is_current:
+            self._program_requirement_before_refine = self.current_requirement
+        else:
+            project_data = self._project_data()
+            self._program_requirement_before_refine = str(
+                project_data.get('objective_text') or project_data.get('objective') or ''
+            ).strip()
         if append_user:
             self._append_chat('user', text)
         self._apply_candidate_profile_overrides(text)
 
-        if self._welcome_is_active():
+        if project_is_current and self._welcome_is_active():
             self.show_main_content()
-        self._set_progress('正在整理控制程序需求...')
-        self.chat_view.show_thinking()
-        self._set_status_text('状态：对话处理中...')
-        self.send_btn.setEnabled(False)
+        if project_is_current:
+            self._set_progress('正在整理控制程序需求...')
+            self.chat_view.show_thinking()
+            self._set_status_text('状态：对话处理中...')
+            self.send_btn.setEnabled(False)
         self._chat_task = 'program_refine'
 
         self.chat_worker = ChatWorker(text, self._program_requirement_prompt(), self)
+        self._bind_worker_to_project(self.chat_worker)
+        self.chat_worker.chat_task = self._chat_task
         self.chat_worker.success.connect(self.on_chat_success)
         self.chat_worker.failure.connect(self.on_chat_failure)
         self.chat_worker.finished.connect(self.on_chat_finished)
@@ -924,9 +963,16 @@ class MainProgramPanel(QWidget):
 
     def _append_chat(self, role: str, text: str):
         role = self._normalize_chat_role(role)
+        target_project = self._project_json_path()
+        if target_project and not self._same_project(
+            target_project,
+            self._current_project_json_path(),
+        ):
+            self._append_chat_to_project_record(target_project, role, text)
+            return
         if role == 'assistant':
             self.chat_view.hide_thinking()
-        self.chat_view.append_message(role, text)
+        self.chat_view.append_message(role, text, animate=(role == 'assistant'))
         if role != 'debug':
             self.chat_history.append({
                 'role': role,
@@ -934,6 +980,14 @@ class MainProgramPanel(QWidget):
                 'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate)
             })
             self._save_chat_record()
+
+    def append_chat_for_project(self, role: str, text: str, project_json):
+        previous = self._callback_project_json_path
+        self._callback_project_json_path = self._canonical_project_path(project_json)
+        try:
+            self._append_chat(role, text)
+        finally:
+            self._callback_project_json_path = previous
 
     @staticmethod
     def _normalize_chat_role(role: str) -> str:
@@ -968,8 +1022,16 @@ class MainProgramPanel(QWidget):
         self._set_status_text(f'状态：{text}')
 
     def _flow_state(self):
+        program_requirement = self.current_requirement
+        if not self._project_context_is_current():
+            project_data = self._project_data()
+            program_requirement = str(
+                project_data.get('objective_text')
+                or project_data.get('objective')
+                or ''
+            ).strip()
         return {
-            'program_requirement': self.current_requirement,
+            'program_requirement': program_requirement,
             'program_generated': self._has_generated_program(),
             'load_curve_saved': self._has_load_curve_saved(),
             'metrics_ready': self._has_metrics_ready(),
@@ -985,6 +1047,7 @@ class MainProgramPanel(QWidget):
         self._set_progress('正在判断对话意图...')
         self.send_btn.setEnabled(False)
         self.route_worker = FlowRouteWorker(text, self._flow_state(), list(self.chat_history), self)
+        self._bind_worker_to_project(self.route_worker)
         self.route_worker.routed.connect(self._on_route_success)
         self.route_worker.failure.connect(self._on_route_failure)
         self.route_worker.finished.connect(self._on_route_finished)
@@ -993,19 +1056,21 @@ class MainProgramPanel(QWidget):
     def _on_route_success(self, route: dict):
         if getattr(self.sender(), 'cancelled', False):
             return
-        text = self._pending_route_text
-        self._pending_route_text = ''
-        self._handle_user_route(text, route)
+        with self._worker_project_context():
+            text = self._pending_route_text
+            self._pending_route_text = ''
+            self._handle_user_route(text, route)
 
     def _on_route_failure(self, error_text: str):
         if getattr(self.sender(), 'cancelled', False):
             return
-        text = self._pending_route_text
-        self._pending_route_text = ''
-        fallback = self._fallback_route(text)
-        self._append_notice('意图判断暂时不可用，已使用本地规则继续。')
-        self._append_debug(f'意图判断失败：{error_text}')
-        self._handle_user_route(text, fallback)
+        with self._worker_project_context():
+            text = self._pending_route_text
+            self._pending_route_text = ''
+            fallback = self._fallback_route(text)
+            self._append_notice('意图判断暂时不可用，已使用本地规则继续。')
+            self._append_debug(f'意图判断失败：{error_text}')
+            self._handle_user_route(text, fallback)
 
     def _on_route_finished(self):
         if not self._assistant_busy():
@@ -1029,6 +1094,17 @@ class MainProgramPanel(QWidget):
     def _handle_user_route(self, text: str, route: dict):
         action = (route or {}).get('action') or ACTION_CLARIFY
         reply = (route or {}).get('reply') or ''
+
+        if not self._project_context_is_current() and action not in {
+            ACTION_ANSWER_QUESTION,
+            ACTION_REVISE_PROGRAM,
+        }:
+            self._append_chat('user', text)
+            self._append_chat(
+                'assistant',
+                reply or '已识别这项操作。请切回该项目后重新确认，以免影响当前打开的项目。',
+            )
+            return
 
         if self._needs_intent_confirmation(action):
             self._append_chat('user', text)
@@ -1100,7 +1176,13 @@ class MainProgramPanel(QWidget):
             return True
         return action == ACTION_REVISE_PROGRAM and self._has_generated_program()
 
-    def _append_intent_confirm_card(self, text: str, route: dict):
+    def _append_intent_confirm_card(
+        self,
+        text: str,
+        route: dict,
+        history_item: dict | None = None,
+    ):
+        route = dict(route or {})
         action = (route or {}).get('action') or ACTION_CLARIFY
         intent_title = self._intent_title(action)
         summary = self._intent_summary(action, text)
@@ -1108,17 +1190,82 @@ class MainProgramPanel(QWidget):
         alternative_action = self._intent_alternative_action(action)
         alternative_label = self._intent_alternative_label(action)
 
+        if history_item is None:
+            history_item = {
+                'kind': 'intent_confirm',
+                'text': text,
+                'route': route,
+                'intent_title': intent_title,
+                'summary': summary,
+                'confirm_label': confirm_label,
+                'alternative_action': alternative_action,
+                'alternative_label': alternative_label,
+                'status': 'pending',
+                'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate),
+            }
+            self.chat_history.append(history_item)
+            self._save_chat_record()
+        else:
+            intent_title = str(history_item.get('intent_title') or intent_title)
+            summary = str(history_item.get('summary') or summary)
+            confirm_label = str(history_item.get('confirm_label') or confirm_label)
+            alternative_action = str(
+                history_item.get('alternative_action') or alternative_action
+            )
+            alternative_label = str(
+                history_item.get('alternative_label') or alternative_label
+            )
+
         card = IntentConfirmCard(
             intent_title=intent_title,
             summary=summary,
             confirm_label=confirm_label,
             alternative_label=alternative_label,
-            on_confirm=lambda: self._execute_confirmed_route(text, action),
-            on_alternative=lambda: self._execute_confirmed_route(text, alternative_action),
-            on_cancel=lambda: self._cancel_intent_confirmation(),
+            on_confirm=lambda: self._resolve_intent_confirmation(
+                history_item,
+                'confirmed',
+                text,
+                action,
+            ),
+            on_alternative=lambda: self._resolve_intent_confirmation(
+                history_item,
+                'alternative',
+                text,
+                alternative_action,
+            ),
+            on_cancel=lambda: self._resolve_intent_confirmation(
+                history_item,
+                'cancelled',
+                text,
+                None,
+            ),
         )
+        status = str(history_item.get('status') or 'pending')
+        if status == 'confirmed':
+            card.set_resolved(f'已选择：{confirm_label}')
+        elif status == 'alternative':
+            card.set_resolved(f'已选择：{alternative_label}')
+        elif status == 'cancelled':
+            card.set_resolved('已取消')
         self.chat_view.append_widget(card, width_ratio=0.78)
-        self._set_status_text('状态：等待确认意图')
+        if status == 'pending':
+            self._set_status_text('状态：等待确认意图')
+
+    def _resolve_intent_confirmation(
+        self,
+        history_item: dict,
+        status: str,
+        text: str,
+        selected_action: str | None,
+    ):
+        history_item['status'] = status
+        if selected_action:
+            history_item['selected_action'] = selected_action
+        self._save_chat_record()
+        if status == 'cancelled':
+            self._cancel_intent_confirmation()
+            return
+        self._execute_confirmed_route(text, selected_action or ACTION_CLARIFY)
 
     def _intent_title(self, action: str) -> str:
         titles = {
@@ -1208,11 +1355,16 @@ class MainProgramPanel(QWidget):
         )
 
     def _start_answer_response(self, text: str):
-        self._set_progress('正在回答问题...')
-        self.send_btn.setEnabled(False)
+        project_is_current = self._project_context_is_current()
+        if project_is_current:
+            self._set_progress('正在回答问题...')
+            self.send_btn.setEnabled(False)
         self._chat_task = 'answer'
-        self.chat_view.show_thinking()
+        if project_is_current:
+            self.chat_view.show_thinking()
         self.chat_worker = ChatWorker(text, self._answer_prompt(), self)
+        self._bind_worker_to_project(self.chat_worker)
+        self.chat_worker.chat_task = self._chat_task
         self.chat_worker.success.connect(self.on_chat_success)
         self.chat_worker.failure.connect(self.on_chat_failure)
         self.chat_worker.finished.connect(self.on_chat_finished)
@@ -1227,6 +1379,10 @@ class MainProgramPanel(QWidget):
             return
         if (self._paused_operation and text.strip(' 。！!') in
                 {'继续', '继续运行', '恢复', '恢复运行', '继续调优', '继续优化', '继续生成'}):
+            if self._paused_project_json_path and not self._same_project(
+                    self._paused_project_json_path, self._project_json_path()):
+                self._append_notice('请切回任务所属的工程后继续运行。')
+                return
             self._append_chat('user', text)
             self.input_edit.clear()
             operation, original_text = self._paused_operation, self._paused_text
@@ -1276,10 +1432,80 @@ class MainProgramPanel(QWidget):
             self.send_btn.setEnabled(False)
             self.input_edit.clear()
 
-    def _project_json_path(self):
+    def _current_project_json_path(self):
         if callable(self.project_json_getter):
             return self.project_json_getter()
         return None
+
+    def _project_json_path(self):
+        return self._callback_project_json_path or self._current_project_json_path()
+
+    @staticmethod
+    def _canonical_project_path(project_json):
+        if not project_json:
+            return None
+        try:
+            return Path(project_json).expanduser().resolve()
+        except (OSError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _same_project(cls, first, second) -> bool:
+        first_path = cls._canonical_project_path(first)
+        second_path = cls._canonical_project_path(second)
+        return first_path is not None and first_path == second_path
+
+    def _project_context_is_current(self) -> bool:
+        if self._callback_project_json_path is None:
+            return True
+        return self._same_project(
+            self._callback_project_json_path,
+            self._current_project_json_path(),
+        )
+
+    def _bind_worker_to_project(self, worker):
+        worker.chat_project_json_path = self._canonical_project_path(
+            self._project_json_path()
+        )
+
+    @contextmanager
+    def _worker_project_context(self):
+        sender = self.sender()
+        project_json = getattr(sender, 'chat_project_json_path', None)
+        previous = self._callback_project_json_path
+        self._callback_project_json_path = project_json or previous
+        try:
+            yield sender
+        finally:
+            self._callback_project_json_path = previous
+
+    def _append_chat_to_project_record(self, project_json, role: str, text: str):
+        if role == 'debug':
+            return
+        project_path = self._canonical_project_path(project_json)
+        if project_path is None:
+            return
+        record_path = project_path.parent / 'record.json'
+        try:
+            data = {}
+            if record_path.exists():
+                with open(record_path, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            history = data.get('main_program')
+            if not isinstance(history, list):
+                history = []
+            history.append({
+                'role': role,
+                'text': text,
+                'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate),
+            })
+            data['main_program'] = history
+            with open(record_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def _project_data(self):
         project_json = self._project_json_path()
@@ -1391,12 +1617,17 @@ class MainProgramPanel(QWidget):
         workers = [self.chat_worker, self.route_worker, self.program_worker]
         if self.requirement_panel is not None:
             workers.append(self.requirement_panel.chat_worker)
+        if self._paused_operation != 'tuning':
+            self._paused_project_json_path = next(
+                (getattr(w, 'chat_project_json_path', None) for w in workers
+                 if w is not None and w.isRunning()), self._project_json_path())
         for worker in workers:
             if worker is not None and worker.isRunning():
                 worker.cancel()
         self._auto_tuning_started = False
         self.chat_view.hide_thinking()
-        self._append_notice('正在停止当前任务；已完成的结果和参数会保留。停止后可输入新指令或“继续运行”。')
+        self.append_chat_for_project('assistant', '正在停止当前任务；已完成的结果和参数会保留。停止后可输入新指令或“继续运行”。',
+                                     self._paused_project_json_path or self._project_json_path())
         self._sync_task_button()
 
     def _auto_start_tuning_if_ready(self, force: bool = False, announce: bool = True, confirmed: bool = False):
@@ -1470,7 +1701,26 @@ class MainProgramPanel(QWidget):
             with open(project_json, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             write_common_requirement_snapshot(Path(project_json), data)
-            for candidate_dir in self._candidate_dirs():
+
+            candidate_dirs = self._candidate_dirs()
+            method_source = str(self._pending_program_text or '').strip()
+            controller_method = detect_controller_method(method_source)
+            method_terms = ('pid', 'ladrc', 'adrc', '自抗扰', '滑模', 'smc', '比例积分')
+            if controller_method is None and not any(
+                term in method_source.lower() for term in method_terms
+            ):
+                controller_method = detect_controller_method(self._program_requirement_before_refine)
+
+            if candidate_dirs:
+                write_candidate_profiles(
+                    Path(project_json).parent,
+                    len(candidate_dirs),
+                    controller_method=controller_method,
+                    preserve_existing=True,
+                )
+                sync_candidate_profiles_from_common(Path(project_json), candidate_dirs)
+
+            for candidate_dir in candidate_dirs:
                 candidate_json = candidate_dir / 'candidate.json'
                 if not candidate_json.exists():
                     continue
@@ -1621,25 +1871,31 @@ class MainProgramPanel(QWidget):
     def on_chat_success(self, reply: str):
         if getattr(self.sender(), 'cancelled', False):
             return
-        self.chat_view.hide_thinking()
-        if self._chat_task == 'answer':
+        with self._worker_project_context() as worker:
+            project_is_current = self._project_context_is_current()
+            if project_is_current:
+                self.chat_view.hide_thinking()
+            chat_task = getattr(worker, 'chat_task', self._chat_task)
+            if chat_task == 'answer':
+                self._append_chat('assistant', reply)
+                self._set_status_text('状态：已回答')
+                return
+
+            if chat_task == 'program_refine' and self._is_requirement_clarification(reply):
+                if project_is_current:
+                    self.current_requirement = self._program_requirement_before_refine
+                self._append_chat('assistant', self._clean_requirement_clarification(reply))
+                self._set_status_text('状态：等待补充原始需求')
+                return
+
             self._append_chat('assistant', reply)
-            self._set_status_text('状态：已回答')
-            return
-
-        if self._chat_task == 'program_refine' and self._is_requirement_clarification(reply):
-            self.current_requirement = self._program_requirement_before_refine
-            self._append_chat('assistant', self._clean_requirement_clarification(reply))
-            self._set_status_text('状态：等待补充原始需求')
-            return
-
-        self._append_chat('assistant', reply)
-        self._apply_candidate_profile_overrides(reply)
-        self.current_requirement = reply
-        self._update_project_json_requirement(reply)
-        self._append_chat('assistant', self._candidate_plan_text())
-        self._set_program_input_mode()
-        self._set_status_text('状态：等待确认生成程序')
+            self._update_project_json_requirement(reply)
+            self._apply_candidate_profile_overrides(reply)
+            self._append_chat('assistant', self._candidate_plan_text())
+            if project_is_current:
+                self.current_requirement = reply
+                self._set_program_input_mode()
+                self._set_status_text('状态：等待确认生成程序')
 
     @staticmethod
     def _is_requirement_clarification(reply: str) -> bool:
@@ -1667,14 +1923,18 @@ class MainProgramPanel(QWidget):
     def on_chat_failure(self, error_text: str):
         if getattr(self.sender(), 'cancelled', False):
             return
-        self.chat_view.hide_thinking()
-        self._append_error('对话失败，请检查设置与网络。', error_text)
-        self._set_status_text('状态：对话失败，请检查设置与网络')
+        with self._worker_project_context():
+            if self._project_context_is_current():
+                self.chat_view.hide_thinking()
+            self._append_error('对话失败，请检查设置与网络。', error_text)
+            self._set_status_text('状态：对话失败，请检查设置与网络')
 
     def on_chat_finished(self):
         if self.sender() is not None and self.sender() is not self.chat_worker:
             return
-        self.chat_view.hide_thinking()
+        with self._worker_project_context():
+            if self._project_context_is_current():
+                self.chat_view.hide_thinking()
         self._chat_task = None
         if not self._assistant_busy():
             self.send_btn.setEnabled(True)
@@ -1721,36 +1981,55 @@ class MainProgramPanel(QWidget):
             llm_config=llm_config,
             parent=self,
         )
-        self.program_worker.progress.connect(self._set_progress)
-        self.program_worker.debug.connect(self._append_debug)
+        self._bind_worker_to_project(self.program_worker)
+        self.program_worker.progress.connect(self._on_program_generation_progress)
+        self.program_worker.debug.connect(self._on_program_generation_debug)
         self.program_worker.success.connect(self._on_program_generation_success)
         self.program_worker.failure.connect(self._on_program_generation_failure)
         self.program_worker.finished.connect(self._on_program_generation_finished)
         self.program_worker.start()
 
+    def _on_program_generation_progress(self, text: str):
+        with self._worker_project_context():
+            self._set_progress(text)
+
+    def _on_program_generation_debug(self, text: str):
+        with self._worker_project_context():
+            self._append_debug(text)
+
     def _on_program_generation_success(self, result: dict):
         if getattr(self.sender(), 'cancelled', False):
             return
-        self._set_status_text('状态：生成完成')
-        self._append_debug('所有 candidate 控制器程序已生成。根目录 src 未被修改。')
-        if callable(self.structure_refresh_callback):
-            self.structure_refresh_callback()
-        self.show_load_curve_card()
+        with self._worker_project_context():
+            if not self._project_context_is_current():
+                self._append_chat(
+                    'assistant',
+                    '控制程序已生成完成。切回该项目后可以继续设置负载曲线。',
+                )
+                return
+            self._set_status_text('状态：生成完成')
+            self._append_debug('所有 candidate 控制器程序已生成。根目录 src 未被修改。')
+            if callable(self.structure_refresh_callback):
+                self.structure_refresh_callback()
+            self.show_load_curve_card()
 
     def _on_program_generation_failure(self, error_text: str):
         if getattr(self.sender(), 'cancelled', False):
             return
-        self._set_status_text('状态：调用失败')
-        self._append_error('生成过程中发生异常。', error_text)
+        with self._worker_project_context():
+            self._set_status_text('状态：调用失败')
+            self._append_error('生成过程中发生异常。', error_text)
 
     def _on_program_generation_finished(self):
         if self.sender() is not None and self.sender() is not self.program_worker:
             return
-        self.chat_view.hide_thinking()
+        with self._worker_project_context() as worker:
+            if self._project_context_is_current():
+                self.chat_view.hide_thinking()
         self.send_btn.setEnabled(True)
         self.run_btn.setEnabled(True)
-        worker = self.program_worker
-        self.program_worker = None
+        if worker is self.program_worker:
+            self.program_worker = None
         if worker is not None:
             worker.deleteLater()
 
@@ -1789,13 +2068,12 @@ class MainProgramPanel(QWidget):
                 self._append_error(f'启动第 {next_round} 轮调优失败：{exc}')
 
     def _project_folder(self):
-        if callable(self.project_json_getter):
-            pj = self.project_json_getter()
-            if pj:
-                try:
-                    return Path(pj).parent
-                except Exception:
-                    pass
+        pj = self._project_json_path()
+        if pj:
+            try:
+                return Path(pj).parent
+            except Exception:
+                pass
         return None
 
     def _save_chat_record(self):
@@ -1818,6 +2096,8 @@ class MainProgramPanel(QWidget):
         project = self._project_json_path()
         self._paused_operation = ('tuning' if project and
                                   (Path(project).parent / 'log/ui/paused_task.json').exists() else None)
+        if self._paused_operation == 'tuning':
+            self._paused_project_json_path = self._canonical_project_path(project)
         self._detach_workflow_panels()
         self.chat_view.clear_messages()
         self.chat_history = []
@@ -1835,8 +2115,22 @@ class MainProgramPanel(QWidget):
             with open(record_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             self.chat_history = data.get('main_program', [])
-            for msg in self.chat_history:
-                self.chat_view.append_message(msg.get('role', 'system'), msg.get('text', ''))
+            if not isinstance(self.chat_history, list):
+                self.chat_history = []
+            for item in self.chat_history:
+                if not isinstance(item, dict):
+                    continue
+                if item.get('kind') == 'intent_confirm':
+                    self._append_intent_confirm_card(
+                        str(item.get('text') or ''),
+                        item.get('route') if isinstance(item.get('route'), dict) else {},
+                        history_item=item,
+                    )
+                    continue
+                self.chat_view.append_message(
+                    item.get('role', 'system'),
+                    item.get('text', ''),
+                )
         except Exception:
             pass
 
@@ -1889,10 +2183,6 @@ class MainProgramPanel(QWidget):
 
         if isinstance(data, dict):
             self.current_requirement = str(data.get('objective_text') or self.current_requirement or '').strip()
-
-        selected_loops = data.get('selected_loops') if isinstance(data, dict) else None
-        if isinstance(selected_loops, list) and selected_loops:
-            self.show_load_curve_card(announce=False)
 
         has_load_curve = self._has_load_curve_saved()
         if has_load_curve:

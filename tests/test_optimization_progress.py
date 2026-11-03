@@ -179,7 +179,7 @@ class OptimizationProgressTests(unittest.TestCase):
             self.assertEqual(statuses, ['状态：candidate_01：仿真完成。'])
             self.assertIn('{"result":1}', log.read_text(encoding='utf-8'))
 
-    def test_ui_launches_single_round_without_forcing_more_rounds(self):
+    def test_ui_launches_project_bound_runner_for_all_configured_rounds(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PyQt5.QtWidgets import QApplication
         sys.path.insert(0, str(ROOT / 'Generate/ui'))
@@ -197,7 +197,7 @@ class OptimizationProgressTests(unittest.TestCase):
                 MainWindow.run_agent_optimization(window, round_number=2)
                 executable, args = process_class.return_value.start.call_args.args
                 self.assertEqual(executable, sys.executable)
-                self.assertIn('--single-round', args)
+                self.assertNotIn('--single-round', args)
                 self.assertNotIn('--force-next-round', args)
                 self.assertEqual(args[args.index('--round') + 1], '2')
                 self.assertEqual(args[0], '-u')

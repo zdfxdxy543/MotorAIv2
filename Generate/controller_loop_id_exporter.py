@@ -357,13 +357,13 @@ def _infer_mech_method(requirement: str, raw_props: list[str], *, original_requi
         if prop in MECH_METHODS:
             return prop
 
-    # 模式3：从 requirement 关键字推断
-    low_req = (requirement or "").lower()
-    if " smc" in f" {low_req}" or "滑模" in requirement:
+    # 模式3：从 search_text（拼接了中文原始需求）关键字推断
+    low_req = (search_text or "").lower()
+    if " smc" in f" {low_req}" or "滑模" in search_text:
         return "smc"
-    if " ladrc" in f" {low_req}" or "adrc" in low_req or "自抗扰" in requirement or "线性自抗扰" in requirement:
+    if " ladrc" in f" {low_req}" or "adrc" in low_req or "自抗扰" in search_text or "线性自抗扰" in search_text:
         return "ladrc"
-    if " pid" in f" {low_req}" or "比例积分" in requirement:
+    if " pid" in f" {low_req}" or "比例积分" in search_text:
         return "pid"
     # MIT and anything else not in MECH_METHODS: fall back to the PID template.
     return "pid"

@@ -323,6 +323,8 @@ class MainWindow(QMainWindow):
         self.current_project_json_path = None
         self._round_transition_token = 0
         self._scheduled_next_round = None
+        self._competition_process = None
+        self._competition_project_json_path = None
 
         # ── load theme BEFORE creating any widgets ──
         self._apply_visual_theme()
@@ -359,6 +361,10 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.action_load)
         file_menu.addAction(self.action_settings)
         file_menu.addAction(self.action_network_config)
+        file_menu.addSeparator()
+        self.action_hardware_design = QAction('硬件设计', self)
+        file_menu.addAction(self.action_hardware_design)
+        self.action_hardware_design.triggered.connect(self.open_hardware_design)
         self.action_new.triggered.connect(self.open_new_project_dialog)
         self.action_load.triggered.connect(self.open_project_json)
         self.action_save.triggered.connect(self.save_project_json)
@@ -379,6 +385,16 @@ class MainWindow(QMainWindow):
         self.run_agent_button.setStyleSheet(primary_button_qss(padding='6px 16px'))
         self.run_agent_button.clicked.connect(self.run_agent_optimization)
         toolbar_layout.addWidget(self.run_agent_button)
+
+        self.open_project_dir_button = QPushButton('项目文件')
+        self.open_project_dir_button.setEnabled(False)
+        self.open_project_dir_button.setStyleSheet(
+            f'QPushButton {{ border: none; background: transparent; padding: 2px 10px; font-size: 11pt; color: {current_theme().text}; }}'
+            f'QPushButton:hover {{ background: {current_theme().panel_hover}; }}'
+            'QPushButton:disabled { color: #888888; }'
+        )
+        self.open_project_dir_button.clicked.connect(self.open_project_directory)
+        toolbar_layout.addWidget(self.open_project_dir_button)
 
         toolbar_layout.addStretch()
         toolbar.setFixedHeight(36)
@@ -505,19 +521,49 @@ class MainWindow(QMainWindow):
         dialog = NetworkConfigDialog(project_json_getter=self.get_current_project_json_path, parent=self)
         dialog.exec_()
 
+    def open_hardware_design(self):
+        """以独立进程方式打开硬件配置工具。"""
+        hw_path = str(MOTORAI_ROOT / 'HardwareConfig')
+
+        # 把主界面配好的 GMP 根目录同步到 HardwareConfig 的配置文件，
+        # 这样打开硬件窗口时就不会再弹 GMP 路径选择框了。
+        gmp_root = (load_settings().get('paths') or {}).get('gmp_root', '') or ''
+        hw_config_path = os.path.join(hw_path, 'config.json')
+        if gmp_root and os.path.isdir(gmp_root):
+            try:
+                existing = {}
+                if os.path.isfile(hw_config_path):
+                    with open(hw_config_path, 'r', encoding='utf-8') as fh:
+                        existing = json.load(fh)
+                existing['gmp_root'] = gmp_root
+                os.makedirs(os.path.dirname(hw_config_path), exist_ok=True)
+                with open(hw_config_path, 'w', encoding='utf-8') as fh:
+                    json.dump(existing, fh, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+
+        subprocess.Popen(
+            [sys.executable, os.path.join(hw_path, 'main.py')],
+            cwd=hw_path,
+        )
+
     def open_new_project_dialog(self):
-        if self.right_panel().main_program_panel._assistant_busy() or self.right_panel().main_program_panel._stopping:
-            self.right_panel().main_program_panel._append_notice('请先停止当前任务，再新建项目。')
-            return
         dialog = NewProjectDialog(self)
         if dialog.exec_() == QDialog.Accepted and dialog.project_json_path:
             self.current_project_json_path = Path(dialog.project_json_path)
             self.action_network_config.setEnabled(True)
+            self.open_project_dir_button.setEnabled(True)
             QMessageBox.information(self, '已加载项目', f'当前项目：{self.current_project_json_path}')
             self._refresh_project_panels()
             self._load_panel_data()
             add_to_history(self.current_project_json_path)
             self.history_panel.refresh()
+
+    def open_project_directory(self):
+        if not self.current_project_json_path:
+            return
+        project_dir = Path(self.current_project_json_path).parent
+        os.startfile(str(project_dir))
 
     def get_current_project_json_path(self):
         return self.current_project_json_path
@@ -568,6 +614,7 @@ class MainWindow(QMainWindow):
         if not project_json_path:
             QMessageBox.warning(self, '提示', '请先打开或创建一个项目文件')
             return
+        project_json_path = Path(project_json_path).expanduser().resolve()
 
         try:
             with open(project_json_path, 'r', encoding='utf-8') as f:
@@ -584,7 +631,7 @@ class MainWindow(QMainWindow):
                     return
                 candidate_count = int(project_data.get('candidate_count') or 4)
 
-                # 使用 QProcess 监控进程完成，支持多轮自动继续
+                # 一个 runner 负责该工程的全部大轮；界面切换不改变任务归属。
                 project_dir = Path(project_json_path).parent
                 log_dir = project_dir / 'log' / 'ui'
                 log_dir.mkdir(parents=True, exist_ok=True)
@@ -597,6 +644,7 @@ class MainWindow(QMainWindow):
                     self.right_panel().main_program_panel._append_notice('调优仍在运行，请先点击停止。')
                     return
 
+                self._competition_project_json_path = project_json_path
                 self._competition_process = QProcess(self)
                 self._competition_process.setProcessChannelMode(QProcess.SeparateChannels)
                 self._competition_process.setWorkingDirectory(str(MOTORAI_ROOT))
@@ -612,7 +660,7 @@ class MainWindow(QMainWindow):
                 self._competition_process.finished.connect(
                     lambda exit_code, exit_status:
                         self._on_competition_finished(exit_code, exit_status,
-                                                       project_json_path)
+                                                       project_json_path, proc)
                 )
                 proc.errorOccurred.connect(lambda error: self._on_competition_error(proc, error))
 
@@ -635,7 +683,6 @@ class MainWindow(QMainWindow):
                     '--parallel', '2',
                     '--optimize-parallel', '1',
                     '--round', str(current_round),
-                    '--single-round',
                 ]
                 if current_round <= 1:
                     cmd_args.append('--skip-generate')
@@ -644,9 +691,10 @@ class MainWindow(QMainWindow):
                 else:
                     (log_dir / 'paused_task.json').unlink(missing_ok=True)
 
-                self._competition_process.start(sys.executable, cmd_args)
+                proc.start(sys.executable, cmd_args)
                 right_panel = self.right_panel()
                 if right_panel is not None:
+                    self._tuning_task_panel = right_panel.main_program_panel
                     right_panel.main_program_panel._paused_operation = None
                     right_panel.main_program_panel.set_tuning_active(True)
                     try:
@@ -697,12 +745,21 @@ class MainWindow(QMainWindow):
         # Keep bytes until a complete line arrives, including split UTF-8 characters.
         lines = (getattr(process, '_motorai_progress_buffer', b'') + data).split(b'\n')
         process._motorai_progress_buffer = lines.pop()
-        right_panel = self.right_panel()
-        if right_panel is None:
-            return
         for line in lines:
             if line.startswith(b'[progress] '):
                 message = line[11:].decode('utf-8', errors='replace').strip()
+                import re
+                match = re.match(r'第 (\d+) 轮开始', message)
+                if match:
+                    process._motorai_round = int(match.group(1))
+                task_project = getattr(process, '_motorai_project', None)
+                if task_project:
+                    current_project = self.get_current_project_json_path()
+                    if not current_project or Path(task_project).resolve() != Path(current_project).resolve():
+                        continue
+                right_panel = self.right_panel()
+                if right_panel is None:
+                    continue
                 try:
                     right_panel.main_program_panel._append_debug(message)
                     right_panel.main_program_panel._set_status_text(f'状态：{message}')
@@ -713,27 +770,40 @@ class MainWindow(QMainWindow):
         if error != QProcess.FailedToStart or process is not getattr(self, '_competition_process', None):
             return
         self._competition_process = None
+        self._competition_project_json_path = None
         panel = self.right_panel().main_program_panel
         panel.set_tuning_active(False)
-        panel._append_error('调优进程启动失败。', process.errorString())
+        project = getattr(process, '_motorai_project', self.get_current_project_json_path())
+        panel.append_chat_for_project('assistant', f'调优进程启动失败：{process.errorString()}', project)
         process.deleteLater()
 
-    def _on_competition_finished(self, exit_code, exit_status, project_json_path):
-        """所有 candidate 调优完成后，读取结果并自动决定是否继续下一轮。"""
+    def _on_competition_finished(self, exit_code, exit_status, project_json_path, process=None):
+        """全部大轮完成后，将结果写回发起工程并刷新可见工程。"""
         # 清理进程引用
         proc = getattr(self, '_competition_process', None)
-        launched_round = getattr(proc, '_motorai_round', 1)
+        if process is not None and process is not proc:
+            process.deleteLater()
+            return
         stopped = getattr(proc, '_motorai_stop_requested', False)
         if proc is not None:
-            self._read_competition_progress(proc, proc._motorai_stdout_path)
+            if hasattr(proc, '_motorai_stdout_path'):
+                self._read_competition_progress(proc, proc._motorai_stdout_path)
+        launched_round = getattr(proc, '_motorai_round', 1)
+        if proc is not None:
             proc.deleteLater()
             self._competition_process = None
-
+        self._competition_project_json_path = None
+        task_panel = getattr(self, "_tuning_task_panel", None)
         if stopped:
             # Tree cleanup owns the completion notification for a user pause.
             return
 
         project_dir = Path(project_json_path).parent
+        remote_pending = list(project_dir.glob('candidates/*/log/optimize/simulation/remote_active.json'))
+        if task_panel is not None:
+            task_panel.set_tuning_active(bool(remote_pending))
+        if remote_pending:
+            self._pending_cleanup_project = project_json_path
         if exit_code == 0:
             (project_dir / 'log/ui/paused_task.json').unlink(missing_ok=True)
 
@@ -762,6 +832,11 @@ class MainWindow(QMainWindow):
         winner = feedback.get('winner', {})
         scoreboard = feedback.get('scoreboard', [])
         satisfied = feedback.get('requirement_satisfied', False)
+        try:
+            with open(project_json_path, 'r', encoding='utf-8') as f:
+                max_rounds = max(1, int(json.load(f).get('max_rounds') or 1))
+        except Exception:
+            max_rounds = 1
 
         lines = [f'第 {current_round} 轮调优已完成。' if exit_code == 0
                  else f'第 {current_round} 轮调优失败。']
@@ -783,9 +858,29 @@ class MainWindow(QMainWindow):
                 pass
             lines.append(f'详细日志：{project_dir / "candidates"} 下各方案的 log/optimize。')
         elif satisfied:
-            lines.append('停止条件已满足，迭代结束。')
+            lines.append('本轮停止条件已满足，已完成配置的大轮迭代。')
+        elif max_rounds > 0 and current_round >= max_rounds:
+            lines.append(f'已达到最大轮次上限（{max_rounds}），停止迭代。')
 
         message = '\n'.join(lines)
+
+        current_project = self.get_current_project_json_path()
+        try:
+            current_project = (
+                Path(current_project).expanduser().resolve()
+                if current_project else None
+            )
+        except (OSError, RuntimeError):
+            current_project = None
+
+        # 后台工程的完成事件不能污染当前打开工程的聊天、状态或结果面板。
+        if current_project != Path(project_json_path).expanduser().resolve():
+            if task_panel is not None:
+                task_panel.append_chat_for_project('assistant', message, project_json_path)
+                if remote_pending:
+                    task_panel.append_chat_for_project('assistant',
+                        '远端任务状态尚未确认，点击停止可以清理本次远端任务。', project_json_path)
+            return
 
         try:
             right_panel = self.right_panel()
@@ -806,57 +901,32 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        # 检查 max_rounds 上限
-        try:
-            with open(project_json_path, 'r', encoding='utf-8') as f:
-                max_rounds = json.load(f).get('max_rounds', 0)
-        except Exception:
-            max_rounds = 0
-
-        if not satisfied and exit_code == 0 and (max_rounds <= 0 or current_round < max_rounds):
-            try:
-                right_panel.main_program_panel._append_notice(
-                    f'正在自动启动第 {current_round + 1} 轮仿真...'
-                )
-            except RuntimeError:
-                return
-            token = self._round_transition_token
-            self._scheduled_next_round = (str(project_json_path), current_round + 1)
-            QTimer.singleShot(500, lambda: self._start_next_round(current_round + 1)
-                              if token == self._round_transition_token else None)
-        elif max_rounds > 0 and current_round >= max_rounds and not satisfied:
-            try:
-                right_panel.main_program_panel._append_notice(
-                    f'已达到最大轮次上限（{max_rounds}），停止迭代。'
-                )
-            except RuntimeError:
-                pass
-        if self._scheduled_next_round is None:
-            remote_pending = list(project_dir.glob('candidates/*/log/optimize/simulation/remote_active.json'))
-            right_panel.main_program_panel.set_tuning_active(bool(remote_pending))
-            if remote_pending:
-                right_panel.main_program_panel._append_notice('远端任务状态尚未确认，点击停止可以清理本次远端任务。')
-
-    def _start_next_round(self, next_round: int):
-        """生成下一轮策略并自动启动调优。"""
-        project_json_path = self.get_current_project_json_path()
-        if not project_json_path:
-            return
-        # Keep LLM work out of the GUI thread so the stop button stays responsive.
-        self.run_agent_optimization(round_number=next_round)
+        if hasattr(self, 'tuning_result_panel') and self.tuning_result_panel is not None:
+            self.tuning_result_panel.refresh_from_project()
+        remote_pending = list(project_dir.glob('candidates/*/log/optimize/simulation/remote_active.json'))
+        right_panel.main_program_panel.set_tuning_active(bool(remote_pending))
+        if remote_pending:
+            self._pending_cleanup_project = project_json_path
+            right_panel.main_program_panel._append_notice('远端任务状态尚未确认，点击停止可以清理本次远端任务。')
 
     def stop_agent_optimization(self):
         self._round_transition_token += 1
         proc = getattr(self, '_competition_process', None)
         scheduled = self._scheduled_next_round
         self._scheduled_next_round = None
-        project = self.get_current_project_json_path()
+        project = (getattr(self, '_pending_cleanup_project', None)
+                   or getattr(self, '_background_agent_project', None)
+                   or self.get_current_project_json_path())
         round_number = getattr(proc, '_motorai_round', scheduled[1] if scheduled else
                                getattr(self, '_paused_tuning_round', 1))
         self._paused_tuning_round = round_number
         if proc is not None:
             proc._motorai_stop_requested = True
             project = proc._motorai_project
+        self._stopping_project = project
+        task_panel = getattr(self, '_tuning_task_panel', None)
+        if task_panel is not None:
+            task_panel._paused_project_json_path = project
         marker = Path(project).parent / 'log/ui/paused_task.json'
         marker.parent.mkdir(parents=True, exist_ok=True)
         write_result_json(marker, {'project': str(project), 'round': round_number})
@@ -896,7 +966,8 @@ class MainWindow(QMainWindow):
             panel._append_error('停止任务失败，请重试。', getattr(worker, 'error', ''))
             return
         panel.set_tuning_active(False)
-        project = self.get_current_project_json_path()
+        project = getattr(self, '_stopping_project', None) or self.get_current_project_json_path()
+        self._pending_cleanup_project = None
         for result_file in Path(project).parent.glob('candidates/*/log/optimize/tuning_result.json'):
             try:
                 result = json.loads(result_file.read_text(encoding='utf-8'))
@@ -905,7 +976,7 @@ class MainWindow(QMainWindow):
                     write_result_json(result_file, result)
             except (OSError, ValueError):
                 pass
-        panel._append_notice('调优已暂停，已完成的迭代和参数已保留。输入“继续运行”可恢复；中断的仿真会重新执行。')
+        panel.append_chat_for_project('assistant', '调优已暂停，已完成的迭代和参数已保留。输入“继续运行”可恢复；中断的仿真会重新执行。', project)
 
     def resume_agent_optimization(self):
         project = self.get_current_project_json_path()
@@ -949,9 +1020,6 @@ class MainWindow(QMainWindow):
         return str(get_output_root(load_settings()))
 
     def open_project_json(self):
-        if self.right_panel().main_program_panel._assistant_busy() or self.right_panel().main_program_panel._stopping:
-            self.right_panel().main_program_panel._append_notice('请先停止当前任务，再切换项目。')
-            return
         default_dir = self._read_project_open_root()
         file_path, _ = QFileDialog.getOpenFileName(self, '选择项目 JSON 文件', default_dir, 'JSON Files (*.json)')
         if not file_path:
@@ -964,6 +1032,7 @@ class MainWindow(QMainWindow):
                 raise ValueError('JSON 顶层必须是对象')
             self.current_project_json_path = selected
             self.action_network_config.setEnabled(True)
+            self.open_project_dir_button.setEnabled(True)
             QMessageBox.information(self, '已加载项目', f'当前项目：{self.current_project_json_path}')
             self._refresh_project_panels()
             self._load_panel_data()
@@ -977,6 +1046,19 @@ class MainWindow(QMainWindow):
         pass
 
     def _can_delete_history_project(self, json_path: Path) -> bool:
+        task_projects = [getattr(self, '_competition_project_json_path', None),
+                         getattr(self, '_stopping_project', None) if getattr(self, '_stop_worker', None) and self._stop_worker.isRunning() else None]
+        background = getattr(self, '_background_agent_process', None)
+        if background is not None and background.poll() is None:
+            task_projects.append(getattr(self, '_background_agent_project', None))
+        panel = self.right_panel().main_program_panel
+        workers = [panel.chat_worker, panel.route_worker, panel.program_worker]
+        if panel.requirement_panel is not None:
+            workers.append(panel.requirement_panel.chat_worker)
+        task_projects.extend(getattr(w, 'chat_project_json_path', None)
+                             for w in workers if w is not None and w.isRunning())
+        if any(p and Path(p).resolve().is_relative_to(json_path.resolve().parent) for p in task_projects):
+            return False
         current = self.get_current_project_json_path()
         if current and Path(current).resolve().is_relative_to(json_path.resolve().parent):
             panel = self.right_panel().main_program_panel
@@ -988,21 +1070,19 @@ class MainWindow(QMainWindow):
         if current and Path(current).resolve().is_relative_to(json_path.resolve().parent):
             self.current_project_json_path = None
             self.action_network_config.setEnabled(False)
+            self.open_project_dir_button.setEnabled(False)
             self._refresh_project_panels()
             self._load_panel_data()
 
     def _on_history_project_opened(self, json_path: Path) -> None:
         """Double-click on a history item: load the project."""
-        panel = self.right_panel().main_program_panel
-        if panel._assistant_busy() or panel._stopping:
-            panel._append_notice('请先停止当前任务，再切换项目。')
-            return
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("JSON 顶层必须是对象")
             self.current_project_json_path = json_path
             self.action_network_config.setEnabled(True)
+            self.open_project_dir_button.setEnabled(True)
             self._refresh_project_panels()
             self._load_panel_data()
             add_to_history(json_path)

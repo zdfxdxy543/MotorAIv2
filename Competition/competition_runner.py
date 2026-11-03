@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -313,6 +314,12 @@ def _safe_int(value: Any) -> int | None:
         return None
 
 
+def _normalize_max_rounds(value: Any) -> int:
+    """Return a finite, positive big-round limit for legacy project files."""
+    parsed = _safe_int(value)
+    return parsed if parsed is not None and parsed >= 1 else 1
+
+
 def stop_conditions_met(score_item: dict[str, Any], stop_conditions: dict[str, Any]) -> bool:
     if not stop_conditions:
         return False
@@ -416,6 +423,7 @@ def run_competition(
     project_json = project_json.expanduser().resolve()
     project_data = load_json_object(project_json)
     print(f"[progress] 第 {round_number} 轮开始，共 {candidates} 个候选方案。", flush=True)
+    max_rounds = _normalize_max_rounds(project_data.get("max_rounds"))
     write_common_requirement_snapshot(project_json, project_data)
     stop_conditions = project_data.get("stop_conditions")
     if not isinstance(stop_conditions, dict):
@@ -461,6 +469,14 @@ def run_competition(
                     if backup_src.exists():
                         shutil.rmtree(backup_src)
                     shutil.copytree(src_dir, backup_src)
+                    # A historical winner must remain an importable CCS project
+                    # with links to its own archived control sources.
+                    if (cdir / 'project/f280049c/.project').is_file():
+                        configured_gmp = project_data.get('gmp_path')
+                        copy_f280049c_project(
+                            round_backup, template=cdir,
+                            gmp_root=Path(configured_gmp) if configured_gmp else None,
+                        )
                 # 优化产物
                 log_opt = cdir / "log" / "optimize"
                 if log_opt.is_dir():
@@ -482,6 +498,20 @@ def run_competition(
                             src_sim = sim_dir / sim_name
                             if src_sim.exists():
                                 shutil.copy2(src_sim, backup_sim / sim_name)
+
+        # ── 清理跨轮污染文件 ──────────────────────────────────────
+        # 备份完成后删除 optimization_history.jsonl 和
+        # evaluation_result.json，防止新轮次的 _find_previous_score
+        # / _find_best_score 跨轮比较上一轮的数据。
+        for cdir in sorted((project_root / "candidates").glob("candidate_*")):
+            if cdir.is_dir():
+                log_opt = cdir / "log" / "optimize"
+                for name in ("optimization_history.jsonl",
+                             "evaluation_result.json",
+                             "tuning_result.json"):
+                    doomed = log_opt / name
+                    doomed.unlink(missing_ok=True)
+        # ───────────────────────────────────────────────────────────
 
         # 用本轮 profiles 覆盖 common
         round_profiles = project_root / "rounds" / f"round_{round_number:02d}" / "candidate_profiles.json"
@@ -641,9 +671,7 @@ def run_competition(
             # Use the same stop-condition check for feedback, CLI and UI.
             fb_data["requirement_satisfied"] = winner_summary["requirement_satisfied"]
             write_json(fb_path, fb_data)
-            max_rounds = int(project_data.get("max_rounds") or 0)
-            at_limit = max_rounds > 0 and round_number >= max_rounds
-            if not at_limit and (force_next_round or not winner_summary["requirement_satisfied"]):
+            if round_number < max_rounds:
                 print(f"[progress] 正在生成第 {round_number + 1} 轮方案策略，等待模型响应。", flush=True)
                 from Competition.next_round_strategy import generate_next_round_strategy  # noqa: E402
                 next_count = int(project_data.get("candidate_count", candidates))
@@ -721,9 +749,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-optimize", action="store_true")
     parser.add_argument("--force-init", action="store_true")
     parser.add_argument("--round", type=int, default=1, help="轮次编号，默认 1")
-    parser.add_argument("--single-round", action="store_true", help="只执行指定轮次，轮次切换交由 UI 管理")
+    parser.add_argument("--single-round", action="store_true", help="只执行指定轮次，供脚本调用和调试使用")
     parser.add_argument('--resume', action='store_true', help='Resume the paused round')
-    parser.add_argument("--force-next-round", action="store_true", help="即使停止条件已满足，也强制生成下一轮策略")
+    parser.add_argument("--force-next-round", action="store_true", help="兼容旧调用；大轮按 max_rounds 执行")
     args = parser.parse_args(argv)
 
     try:

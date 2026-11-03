@@ -6,7 +6,7 @@
 #define POS_KI 1.0f
 
 #define VEL_KP 5.0f
-#define VEL_KI 1.0f
+#define VEL_KI 10.0f
 
 // Current loop: factors on the GMP auto-tuned PI gains (1.0 = auto-tuned)
 #define CUR_KP_SCALE 1.0f

@@ -323,6 +323,7 @@ class OptimizationTools:
         inspect evaluation_result/current_parameters/recent_history, decide an
         update, then call apply_parameter_update_and_record.
         """
+        self._automation().pop('_last_tuning_evaluation', None)
         if self._best_score is None:
             saved = self._automation().get('_optimization_best_state') or {}
             if isinstance(saved.get('score'), (int, float)) and isinstance(saved.get('parameters'), dict):
@@ -394,6 +395,15 @@ class OptimizationTools:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             context["evaluation_result_read_error"] = f"{type(exc).__name__}: {exc}"
             context["evaluation_result"] = {}
+
+        # Keep the evaluated parameters before rollback changes the header. The
+        # terminal history record must describe the run that produced this score.
+        if context['evaluation_success'] and context.get('evaluation_result'):
+            self._automation()['_last_tuning_evaluation'] = {
+                'parameters': dict(context['current_parameters_before_run']),
+                'evaluation_result': context['evaluation_result'],
+                'simulation_success': context['simulation_success'],
+            }
 
         # ── 最佳分数追踪 & 自动回退 ──────────────────────────────────────
         current_score = context.get("overall_score")
