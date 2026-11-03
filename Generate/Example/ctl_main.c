@@ -200,36 +200,39 @@ gmp_task_status_t tsk_protect(gmp_task_t* tsk)
 {
     GMP_UNUSED_VAR(tsk);
 
-    uint32_t error_mask = ctl_get_mtr_protect_mask(&protection);
-
-    if (mtr_ctrl.flag_enable_current_ctrl)
-    {
-        error_mask = error_mask & ~MTR_PROT_DEVIATION;
-    }
-    else
-    {
-        error_mask = error_mask | MTR_PROT_DEVIATION;
-    }
-
-    ctl_set_mtr_protect_mask(&protection, error_mask);
-
-#ifdef ENABLE_MOTOR_FAULT_PROTECTION
-    if (ctl_dispatch_mtr_protect_slow(&protection))
-    {
-        cia402_fault_request(&cia402_sm);
-    }
-#endif // ENABLE_MOTOR_FAULT_PROTECTION
+    // The deviation mask and the slow checks (under-voltage, over-temperature) now run in
+    // ctl_dispatch() (ctl_main.h) every ISR while the output is enabled: this task was never added to
+    // the scheduler, and its debounce limits are counted in controller periods anyway. Kept as an
+    // empty task so existing task tables still link.
 
     return GMP_TASK_DONE;
 }
 
 void ctl_enable_pwm()
 {
+    // Start every enable from a clean state: no wound-up integrators and no protection bits latched
+    // while the output was off (a latched bit would trip the fast protection at once).
+    clear_all_controllers();
+    ctl_clear_mtr_protect(&protection);
+
+    // ctl_dispatch() runs the controllers and the protection only while this flag is set.
+    flag_system_running = 1;
+
+    // Hardware only (trip-zone flags, gate enable). Controller state is handled here, not in the
+    // platform layer.
     ctl_fast_enable_output();
+
+    // clear_all_controllers() disables the SMC controller: switch it on again as the very last step,
+    // after the flag is set (the idle branch of ctl_dispatch() clears controllers) and after
+    // ctl_fast_enable_output() (some platform templates still clear the controllers there).
+    // Start SMC Mech Enable
+    // ctl_enable_smc_mech_ctrl(&smc_ctrl);
+    // End SMC Mech Enable
 }
 
 void ctl_disable_pwm()
 {
+    flag_system_running = 0;
     ctl_fast_disable_output();
 }
 
@@ -375,8 +378,21 @@ void Setup_Motor_Current()
     mtr_ctrl_init.v_base = CTRL_VOLTAGE_BASE;
     mtr_ctrl_init.i_base = CTRL_CURRENT_BASE;
 
+    // DC bus voltage, and the phase-voltage limit (RMS) of the current controller:
+    // max_vs (p.u.) = v_phase_limit * sqrt(2) / v_base = 1.0. The SVPWM modulator maps 1.0 p.u. to Vdc/2,
+    // 87% of its linear range (Vdc/sqrt(3)); the margin keeps a low-side on-time for shunt sampling.
+    // The rated motor voltage is not an inverter limit: with it (36 V on a 48 V bus, max_vs 1.84) the
+    // PI integrators wound up beyond what the modulator can produce.
+#ifdef CTRL_DCBUS_VOLTAGE
+    mtr_ctrl_init.v_bus = CTRL_DCBUS_VOLTAGE;
+#else
     mtr_ctrl_init.v_bus = CTRL_VOLTAGE_BASE;
-    mtr_ctrl_init.v_phase_limit = MOTOR_PARAM_RATED_VOLTAGE;
+#endif // CTRL_DCBUS_VOLTAGE
+#ifdef CTRL_PHASE_VOLTAGE_LIMIT
+    mtr_ctrl_init.v_phase_limit = CTRL_PHASE_VOLTAGE_LIMIT;
+#else
+    mtr_ctrl_init.v_phase_limit = CTRL_VOLTAGE_BASE / 1.41421356f;
+#endif // CTRL_PHASE_VOLTAGE_LIMIT
 
     mtr_ctrl_init.freq_base = MOTOR_PARAM_RATED_FREQUENCY;
     mtr_ctrl_init.spd_base = MOTOR_PARAM_MAX_SPEED / 1000;
@@ -386,12 +402,30 @@ void Setup_Motor_Current()
     mtr_ctrl_init.mtr_Lq = MOTOR_PARAM_LS;
     mtr_ctrl_init.mtr_Rs = MOTOR_PARAM_RS;
 
+    // GMP auto-tuning from the motor model: wc = 2*fs/9 (rad/s),
+    // kp = L*wc*Ibase/Vbase, ki = Rs*wc*Ibase/Vbase (per unit).
     ctl_auto_tuning_foc_core(&mtr_ctrl_init);
-    // 用 paras.h 的 CUR_KP/CUR_KI 覆盖自整定 PI 增益，使电流环参数可被 Optimize Agent 调优
+
+#if defined(CTRL_HW_CUR_KP) && defined(CTRL_HW_CUR_KI)
+    // Absolute per-unit gains measured on this hardware (platform ctrl_settings.h).
+    mtr_ctrl_init.kpd = CTRL_HW_CUR_KP;
+    mtr_ctrl_init.kpq = CTRL_HW_CUR_KP;
+    mtr_ctrl_init.kid = CTRL_HW_CUR_KI;
+    mtr_ctrl_init.kiq = CTRL_HW_CUR_KI;
+#elif defined(CUR_KP_SCALE) && defined(CUR_KI_SCALE)
+    // Tunable factors from paras.h (Optimize Agent), applied to the auto-tuned gains; 1.0 keeps them.
+    // Being relative, the same values stay valid when the motor or the base values change.
+    mtr_ctrl_init.kpd = mtr_ctrl_init.kpd * CUR_KP_SCALE;
+    mtr_ctrl_init.kpq = mtr_ctrl_init.kpq * CUR_KP_SCALE;
+    mtr_ctrl_init.kid = mtr_ctrl_init.kid * CUR_KI_SCALE;
+    mtr_ctrl_init.kiq = mtr_ctrl_init.kiq * CUR_KI_SCALE;
+#elif defined(CUR_KP) && defined(CUR_KI)
+    // Legacy paras.h: absolute per-unit gains.
     mtr_ctrl_init.kpd = CUR_KP;
     mtr_ctrl_init.kpq = CUR_KP;
     mtr_ctrl_init.kid = CUR_KI;
     mtr_ctrl_init.kiq = CUR_KI;
+#endif
     ctl_init_foc_core(&mtr_ctrl, &mtr_ctrl_init);
 }
 

@@ -62,6 +62,14 @@ extern "C"
 #define MY_BOARD_DCBUS_VOLTAGE_SENSE_TYPE  (1) // VS_TYPE_PHASE_GND
 #define MY_BOARD_DCBUS_CURRENT_SENSE_TYPE  (SENSOR_NONE) // SENSOR_NONE
 #define MY_BOARD_THERMAL_SENSE_TYPE        (THERMAL_SENSOR_NTC) // THERMAL_SENSOR_NTC
+
+//--- 3.2: Gate Drive and PWM Interface ---
+// Gate-driver input polarity and which EPWM output drives which switch. The F280049C project generator
+// derives from them the dead-band mode (active-low inputs: ALC, active-high: AHC) and, for low-side
+// shunts, the ADC SOC point (middle of the low-side on-time), and reports mismatches with the .syscfg.
+#define MY_BOARD_GATE_INPUT_ACTIVE_LOW (1) // 1: gate driver inputs active low (e.g. IR2136 driven directly)
+#define MY_BOARD_PWM_A_DRIVES_LOW_SIDE (0) // 0: EPWMxA -> high side (HIN), EPWMxB -> low side (LIN)
+
 //=================================================================================================
 // Section 4: Sensing Circuit Parameters
 // Description: This section defines the detailed electrical parameters of all sensing circuits.
@@ -80,6 +88,9 @@ extern "C"
 #define MY_BOARD_PH_CURRENT_ZERO_BIAS_V      (2.5f)   // Sensor output voltage at zero current (V)
 #endif
 #define MY_BOARD_PH_CURRENT_SENSE_POLE_HZ (100.0e3f) // Filter bandwidth of the signal path (Hz)
+// Polarity of the phase-current amplifier output.
+// 0: output rises when phase current flows from the inverter into the motor; 1: output falls.
+#define MY_BOARD_PH_CSA_INVERTING (0)
 
 //--- 4.2: Phase Voltage Sensing ---
 #if (MY_BOARD_PH_VOLTAGE_SENSE_TYPE != 0) // Not SENSOR_NONE

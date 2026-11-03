@@ -45,8 +45,8 @@
 ///////////////////////////////////////////////////////////
 // Encoder Properties
 
-// Encoder Full scale
-#define CTRL_POS_ENC_FS (16384)
+// Encoder counts per mechanical revolution: 2500 lines, quadrature x4.
+#define CTRL_POS_ENC_FS (10000)
 
 // Encoder Bias
 #define CTRL_POS_ENC_BIAS (0.0f)

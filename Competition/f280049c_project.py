@@ -11,6 +11,8 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+from Competition.f280049c_consistency import run_f280049c_consistency_check
+
 MOTORAI_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = MOTORAI_ROOT / 'Generate/Example/mcs_pmsm_nt'
 LOCAL_INCLUDES = ['../../src', 'xplt', 'syscfg']
@@ -246,6 +248,8 @@ def copy_f280049c_project(candidate_root: Path, template: Path | None = None, *,
             raise FileExistsError(f'Existing f280049c folder is not a CCS project: {destination}')
         _ensure_cproject_version(destination / '.cproject')
         _configure_sysconfig(destination)
+        # Existing projects are never rewritten: only report what does not match.
+        run_f280049c_consistency_check(destination)
         return destination
     template = (template or TEMPLATE).expanduser().resolve()
     original = template / 'project/f280049c'
@@ -290,4 +294,5 @@ def copy_f280049c_project(candidate_root: Path, template: Path | None = None, *,
                 if attempt == 10 or destination.exists():
                     raise
                 time.sleep(0.1)
+    run_f280049c_consistency_check(destination)
     return destination

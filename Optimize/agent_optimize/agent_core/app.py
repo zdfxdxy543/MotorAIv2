@@ -43,6 +43,11 @@ def _infer_parameter_range(name: str, current_value: float) -> dict[str, Any]:
         return {"min": 0.05, "max": round(max(abs_val * 5.0, 10.0), 4),
                 "description": "自动补全：限幅参数"}
 
+    # ── 相对自整定值的倍数（CUR_KP_SCALE, CUR_KI_SCALE）──────────────
+    if name_upper.endswith("_SCALE"):
+        return {"min": 0.3, "max": round(max(abs_val * 2.0, 2.0), 4),
+                "description": "自动补全：相对自整定值的倍数"}
+
     # ── PID 增益 ─────────────────────────────────────────────────
     if name_upper.endswith("_KP"):
         return {"min": 0.1, "max": round(max(abs_val * 5.0, 20.0), 4),

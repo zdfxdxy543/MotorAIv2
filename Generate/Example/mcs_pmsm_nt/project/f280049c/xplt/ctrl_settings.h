@@ -22,6 +22,12 @@
 // Controller Frequency
 #define CONTROLLER_FREQUENCY (20e3)
 
+// Crystal fitted on the controller board (LAUNCHXL-F280049C: 20 MHz). 280049C_LaunchPad.syscfg labels the
+// crystal 12 MHz but programs X1_XTAL x 10 / 2, so SYSCLK is 100 MHz with this crystal and the EPWM
+// period (2500, up-down count) gives CONTROLLER_FREQUENCY. Not used by the firmware: only the project
+// generator's consistency check reads it. The clock configuration itself is left unchanged.
+#define CTRL_BOARD_XTAL_FREQ_MHZ (20)
+
 // PWM depth
 #define CTRL_PWM_CMP_MAX (2500 - 1)
 
@@ -83,6 +89,15 @@
 // Current sensor bias, V
 #define CTRL_INVERTER_CURRENT_BIAS (MY_BOARD_PH_CSA_BIAS_V)
 
+// Current sensor polarity, taken from the board header.
+// 1: the amplifier output falls with positive phase current; xplt.ctl_interface.h then mirrors the raw
+//    codes (4095 - code) so that iuvw keeps the "positive = into the motor" convention.
+#ifdef MY_BOARD_PH_CSA_INVERTING
+#define CTRL_INVERTER_CURRENT_INVERT (MY_BOARD_PH_CSA_INVERTING)
+#else
+#define CTRL_INVERTER_CURRENT_INVERT (0)
+#endif // MY_BOARD_PH_CSA_INVERTING
+
 // Voltage sensor sensitivity, V/V
 #define CTRL_INVERTER_VOLTAGE_SENSITIVITY (MY_BOARD_PH_VOLTAGE_SENSE_GAIN)
 
@@ -141,6 +156,19 @@
 
 // Enable Cia402 Debug Information
 //#define GMP_CTL_FM_CONFIG_ENABLE_DEBUG_INFO
+
+//=================================================================================================
+// Current-loop gains on this platform
+//
+// By default ctl_main.c uses GMP's auto-tuned current PI (bandwidth fs / (9*pi), from MOTOR_PARAM_LS /
+// MOTOR_PARAM_RS) multiplied by the CUR_KP_SCALE / CUR_KI_SCALE factors in src/paras.generated.h, the
+// same as the simulation:
+//   KP = L * wc * CTRL_CURRENT_BASE / CTRL_VOLTAGE_BASE,  KI = R * wc * CTRL_CURRENT_BASE / CTRL_VOLTAGE_BASE,
+//   wc = 2 * fs / 9 rad/s. SM060R20B30 at 20 kHz, 48 V, 10 A base: KP 0.72, KI 265.
+// To force absolute p.u. gains on the board (e.g. during bring-up), define both macros.
+// pmsm_test1 / candidate_02 ran on the MONKEY board with 0.5 / 200.
+//#define CTRL_HW_CUR_KP (0.5f)
+//#define CTRL_HW_CUR_KI (200.0f)
 
 //=================================================================================================
 // Board peripheral mapping

@@ -423,7 +423,7 @@ def _deduplicate_inherit(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]
             dup["parameter_seed_policy"] = {
                 "mode": "inherit_then_perturb",
                 "source_candidate": source,
-                "perturbation_direction": "提高 VEL_KP 约 3%，提高 VEL_KI 约 3%，提高 CUR_KP 约 3%，提高 CUR_KI 约 3%",
+                "perturbation_direction": "提高 VEL_KP 约 3%，提高 VEL_KI 约 3%，提高 CUR_KP_SCALE 约 3%，提高 CUR_KI_SCALE 约 3%",
             }
             dup["name"] = dup_name + "（微调）" if dup_name else f"继承 {source}（微调）"
         else:

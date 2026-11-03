@@ -33,8 +33,35 @@ Older candidates regain missing SysConfig editor settings when continued, while
 keeping their existing build exclusions and board sources. If their script has
 been edited separately, reconcile its peripheral names and bindings before
 enabling generation and excluding the copied root `syscfg` sources.
-The local custom motor/board parameters and BUILD_LEVEL=5 come from the existing
-MotorAI hardware target and need validation on the intended motor and board.
 Simulation tuning does not update hardware ADC/PWM mappings, sampling frequency,
 motor or board constants, and does not build or flash hardware automatically.
 Copy the whole candidate folder to keep its shared `src` available.
+
+## Running on the board
+
+The template targets LAUNCHXL-F280049C (20 MHz crystal, 100 MHz SYSCLK) with the MONKEY
+driver board (IR2136, active-low inputs driven directly by EPWM6/5/3 for U/V/W, low-side
+shunts on U and V) and the SM060R20B30 motor; it was validated up to the speed loop on
+pmsm_test1 / candidate_02 in 2026-11:
+
+- `.syscfg`: external ADC reference (VREFHI tied to 3.3 V), dead band ALC, all ADC SOCs
+  triggered by EPWM6 SOCA at TBCTR = 0 (middle of the low-side on-time), eQEP2 QPOSMAX 9999.
+  The clock tree labels the crystal 12 MHz; with the 20 MHz crystal the programmed PLL gives
+  100 MHz and is left unchanged. Values SysConfig derives from the label (e.g. SCI baud rate)
+  are 1.67 times higher in reality.
+- Board specifics live in `xplt/MONKEY_BOARD.h` (gate polarity, A/B wiring, amplifier gain
+  and polarity).
+- Each time a candidate is generated or continued, `Competition/f280049c_consistency.py`
+  checks the `.syscfg` against the `xplt` headers (PWM/interrupt frequency, dead-band
+  polarity, ADC trigger source and sampling point, ADC/DAC reference, encoder counter range)
+  and writes `hw_consistency_report.md` into the project; errors and warnings are printed.
+  Existing projects are only reported on, never changed.
+- `BUILD_LEVEL` in `xplt/ctrl_settings.h`: 1 voltage open loop (ramp angle), 2 current loop
+  (ramp angle, IF), 3 current loop (encoder angle), 4 the generated speed/position
+  controller. Controllers run only in CiA402 OPERATION_ENABLED and are cleared, together
+  with the protection state, on every enable.
+- Current-loop gains are GMP's auto-tuned values times `CUR_KP_SCALE` / `CUR_KI_SCALE` from
+  `src/paras.generated.h`; define `CTRL_HW_CUR_KP` / `CTRL_HW_CUR_KI` in `ctrl_settings.h` to
+  force absolute values on the board (candidate_02 uses 0.5 / 200).
+- For another driver board, generate its header with HardwareConfig and adjust the
+  `.syscfg` as the report says.

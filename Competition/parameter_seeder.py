@@ -41,6 +41,19 @@ _FIXED_PARAMETERS: set[str] = {
     "SPEED_LIMIT",
 }
 
+# ── 不做差异化扰动的参数：初值保持模板值，但仍可继承、可被 Optimize 调整 ─────────
+# CUR_KP_SCALE / CUR_KI_SCALE 是相对 GMP 自整定电流环增益的倍数，模板值 1.0 已由电机 L/R、
+# 基值和控制频率算出。按方案倍乘（如"快速响应" KP×1.5~2.5）会把电流环带宽推过采样/计算延时
+# 允许的范围，仿真里看不出（SIL 没有这些延时），上板即振荡或过流（pmsm_test1 的 CUR_KP 2.45
+# 就是这样来的）。旧模板的绝对值 CUR_KP / CUR_KI 同样不扰动。
+# 注意：不能放进 _FIXED_PARAMETERS，那样参数继承（inherit）也会跳过它们。
+_NO_PERTURB_PARAMETERS: set[str] = {
+    "CUR_KP_SCALE",
+    "CUR_KI_SCALE",
+    "CUR_KP",
+    "CUR_KI",
+}
+
 
 # ── 语义分类 ────────────────────────────────────────────────────────────────
 
@@ -268,6 +281,21 @@ def seed_parameters(
                 "multiplier": None,
                 "skipped": True,
                 "reason": "固定参数，保持在 per-unit 基准值不变",
+                "raw_old": param.raw_value,
+            })
+            continue
+
+        # 电流环增益：保持模板值（自整定倍数 1.0），见 _NO_PERTURB_PARAMETERS
+        if name.upper().strip() in _NO_PERTURB_PARAMETERS:
+            skipped_count += 1
+            report_params.append({
+                "name": name,
+                "category": cls,
+                "old_value": param.value,
+                "new_value": param.value,
+                "multiplier": None,
+                "skipped": True,
+                "reason": "电流环增益不做方案扰动，保持模板值（GMP 自整定倍数）",
                 "raw_old": param.raw_value,
             })
             continue

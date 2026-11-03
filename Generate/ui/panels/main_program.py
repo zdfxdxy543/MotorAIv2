@@ -62,8 +62,10 @@ def _build_tuning_policy_from_loops(selected_loops):
 
     allowed_parameters = {}
     if 'current_loop' in loop_names or 'current_error_loop' in loop_names:
-        allowed_parameters['CUR_KP'] = {'min': 1.0, 'max': 500.0, 'description': '电流环比例增益'}
-        allowed_parameters['CUR_KI'] = {'min': 0.0, 'max': 12000.0, 'description': '电流环积分增益'}
+        # 电流环 PI 以 GMP 自整定值为基准（由电机 L/R、基值和控制频率算出），这里调的是倍数。
+        # SIL 模型没有采样/计算延时，范围不宜放宽，否则仿真最优的增益上板会振荡。
+        allowed_parameters['CUR_KP_SCALE'] = {'min': 0.3, 'max': 2.0, 'description': '电流环比例增益，相对 GMP 自整定值的倍数'}
+        allowed_parameters['CUR_KI_SCALE'] = {'min': 0.3, 'max': 3.0, 'description': '电流环积分增益，相对 GMP 自整定值的倍数'}
         allowed_parameters['CUR_LIMIT'] = {'min': 0.05, 'max': 1.0, 'description': '电流限幅'}
     if 'speed_loop' in loop_names or 'speed_error_loop' in loop_names or 'mech_loop' in loop_names:
         allowed_parameters['VEL_KP'] = {'min': 0.1, 'max': 100.0, 'description': '速度环比例增益'}

@@ -19,6 +19,13 @@
 
 #include <core/dev/datalink/pil_core.h>
 
+// Bring-up level, normally set in ctrl_settings.h (included through xplt.peripheral.h):
+// 1 voltage open loop with ramp angle, 2 current loop with ramp angle (IF),
+// 3 current loop with encoder angle, 4 and above: the generated speed / position controller.
+#ifndef BUILD_LEVEL
+#define BUILD_LEVEL (4)
+#endif // BUILD_LEVEL
+
 #ifndef _FILE_CTL_MAIN_H_
 #define _FILE_CTL_MAIN_H_
 
@@ -112,9 +119,23 @@ GMP_STATIC_INLINE void ctl_dispatch(void)
         // Calculate Motor Speed
         ctl_step_spd_calc(&spd_enc);
 
-        // Start Motor Control
+        if (flag_system_running)
+        {
+            // Start Motor Control
 
-        // End Motor Control
+            // End Motor Control
+        }
+        else
+        {
+            // Output disabled (CiA402 not in OPERATION_ENABLED): hold every controller in reset so
+            // nothing winds up while no current can flow. ctl_enable_pwm() clears them again before
+            // the output is switched on. The FOC core is still stepped so that the measurement chain
+            // runs (values are indicative only: its filters restart every cycle); its voltage output
+            // is not applied below.
+            clear_all_controllers();
+            if (mtr_ctrl.pos_if != NULL)
+                ctl_step_foc_core(&mtr_ctrl);
+        }
 
 #ifdef ENABLE_SMO
         ctrl_gt udc_for_smo = ctl_mul(CTL_CTRL_CONST_1_OVER_SQRT3, mtr_ctrl.udc);
@@ -145,17 +166,49 @@ GMP_STATIC_INLINE void ctl_dispatch(void)
 #endif // ENABLE_SMO
 
 #ifdef ENABLE_MOTOR_FAULT_PROTECTION
-        // Motor protection callback, fast task
-        if (ctl_step_mtr_protect_fast(&protection))
+        // Motor protection. Only evaluated while the output is enabled: with PWM off the measured
+        // current is zero, so comparing it with the reference would latch a false "deviation" (and other
+        // latched bits would trip the next enable at once).
+        if (flag_system_running)
         {
-            cia402_fault_request(&cia402_sm);
+            // The deviation |idq_ref - idq| only means something while the current loop is closed
+            // (BUILD_LEVEL 1 runs a voltage open loop). While it is masked, drop any half-counted or
+            // latched deviation so that unmasking it later does not trip at once.
+            if (mtr_ctrl.flag_enable_current_ctrl)
+            {
+                protection.error_mask.all &= ~((uint32_t)MTR_PROT_DEVIATION);
+            }
+            else
+            {
+                protection.error_mask.all |= MTR_PROT_DEVIATION;
+                protection.error_code.bit.deviation = 0;
+                protection.cnt_dev = 0;
+            }
+
+            // Fast checks (over-voltage, over-current, deviation) and slow ones (under-voltage,
+            // over-temperature). All debounce limits are counted in controller periods (see
+            // ctl_init_mtr_protect(), e.g. deviation fs/5 = 200 ms, under-voltage fs/10 = 100 ms), so
+            // both run here, every ISR.
+            if (ctl_step_mtr_protect_fast(&protection) || ctl_dispatch_mtr_protect_slow(&protection))
+            {
+                cia402_fault_request(&cia402_sm);
+            }
         }
 #endif // ENABLE_MOTOR_FAULT_PROTECTION
 
-        // mix all output
-        spwm.vab0_out.dat[phase_alpha] = mtr_ctrl.vab0.dat[phase_alpha];
-        spwm.vab0_out.dat[phase_beta] = mtr_ctrl.vab0.dat[phase_beta];
-        spwm.vab0_out.dat[phase_0] = mtr_ctrl.vab0.dat[phase_0];
+        // mix all output; command zero voltage while the output is disabled
+        if (flag_system_running)
+        {
+            spwm.vab0_out.dat[phase_alpha] = mtr_ctrl.vab0.dat[phase_alpha];
+            spwm.vab0_out.dat[phase_beta] = mtr_ctrl.vab0.dat[phase_beta];
+            spwm.vab0_out.dat[phase_0] = mtr_ctrl.vab0.dat[phase_0];
+        }
+        else
+        {
+            spwm.vab0_out.dat[phase_alpha] = 0;
+            spwm.vab0_out.dat[phase_beta] = 0;
+            spwm.vab0_out.dat[phase_0] = 0;
+        }
 
         // modulation
 #if defined USING_NPC_MODULATOR

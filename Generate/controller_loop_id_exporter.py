@@ -86,7 +86,11 @@ LOOP_PROPERTY_LIBRARY = {
 }
 
 MECH_TARGETS = {"speed", "position"}
-MECH_METHODS = {"pid", "mit", "smc", "ladrc"}
+# Mechanical-loop methods the template merge (merge_loop_ids_into_ctl_main.py) can generate.
+# "mit" (GMP mit_mech_ctrl.h) is not implemented in the templates yet: offering it produced C code that
+# references an undeclared controller, so it is not offered and is mapped to pid.
+MECH_METHODS = {"pid", "smc", "ladrc"}
+UNSUPPORTED_MECH_METHODS = {"mit"}
 
 
 def default_settings_path() -> Path:
@@ -213,7 +217,7 @@ def build_user_prompt(requirement: str) -> str:
         "11) For position control scenarios, it is valid to return position_error_loop and torque_reference_loop when the requirement describes error-to-torque control.\n\n"
         "12) selected_loops must be ordered from inner loop to outer loop.\n"
         "13) properties must be a non-empty array of strings that names the key signals or variables used by that loop.\n"
-        "14) For mech_loop (or speed/position mechanical loops that will be normalized to mech_loop), properties must contain exactly two items in order: [speed|position, pid|mit|smc|ladrc]. SMC is position-only — always pair smc with position, never with speed.\n"
+        "14) For mech_loop (or speed/position mechanical loops that will be normalized to mech_loop), properties must contain exactly two items in order: [speed|position, pid|smc|ladrc]. SMC is position-only — always pair smc with position, never with speed.\n"
         "15) For non-mechanical loops, each loop must have exactly one property, and for known loop names it must come from the designed property library.\n"
         f"Natural-language requirement:\n{requirement.strip()}\n\n"
         "Output JSON template:\n"
@@ -357,12 +361,11 @@ def _infer_mech_method(requirement: str, raw_props: list[str], *, original_requi
     low_req = (requirement or "").lower()
     if " smc" in f" {low_req}" or "滑模" in requirement:
         return "smc"
-    if " mit" in f" {low_req}" or " model-in-the-loop" in low_req or "模型在环" in requirement:
-        return "mit"
     if " ladrc" in f" {low_req}" or "adrc" in low_req or "自抗扰" in requirement or "线性自抗扰" in requirement:
         return "ladrc"
     if " pid" in f" {low_req}" or "比例积分" in requirement:
         return "pid"
+    # MIT and anything else not in MECH_METHODS: fall back to the PID template.
     return "pid"
 
 
@@ -480,7 +483,7 @@ def _normalize_mechanical_loops(payload: dict[str, Any], *, original_requirement
     if not mech_added and any(("speed" in (l.get("name") or "").lower() or "position" in (l.get("name") or "").lower()) for l in loops):
         new_loops.insert(0, {"id": "loop_mech_001", "name": "mech_loop", "properties": ["speed", mech_method]})
 
-    # Ensure mech_loop always keeps two ordered attributes: [speed|position, pid|mit|smc]
+    # Ensure mech_loop always keeps two ordered attributes: [speed|position, pid|smc|ladrc]
     for loop in new_loops:
         if (loop.get("name") or "").lower() != "mech_loop":
             continue

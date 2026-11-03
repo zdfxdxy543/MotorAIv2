@@ -194,7 +194,7 @@ def candidate_design_profile(index: int) -> dict[str, Any]:
             "generation_strategy": {
                 "stage": "generate",
                 "current_mode": "template_merge_v1",
-                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/mit/smc 方法标记，再由模板合并生成 ctl_main.c。",
+                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/smc/ladrc 方法标记，再由模板合并生成 ctl_main.c（mit 尚未实现）。",
                 "future_modes": ["full_controller_generation", "gain_scheduling"],
             },
             "optimize_policy": "shared_metrics_shared_scoring",
@@ -207,11 +207,11 @@ def candidate_design_profile(index: int) -> dict[str, Any]:
             "structure_bias": "快速响应型，优先调节时间和上升时间。",
             "prompt": "本候选方案优先提高动态响应速度、缩短上升时间和调节时间，在稳定约束内允许更积极的环路配置。",
             "implementation_bias": "代码生成阶段可优先使用更积极的前馈、较快外环响应和动态限幅策略；参数迭代阶段不因此改变评分规则。",
-            "preferred_control_methods": ["pid", "feedforward", "mit"],
+            "preferred_control_methods": ["pid", "feedforward"],
             "generation_strategy": {
                 "stage": "generate",
                 "current_mode": "template_merge_v1",
-                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/mit/smc 方法标记，再由模板合并生成 ctl_main.c。",
+                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/smc/ladrc 方法标记，再由模板合并生成 ctl_main.c（mit 尚未实现）。",
                 "future_modes": ["full_controller_generation", "feedforward", "mit"],
             },
             "optimize_policy": "shared_metrics_shared_scoring",
@@ -228,7 +228,7 @@ def candidate_design_profile(index: int) -> dict[str, Any]:
             "generation_strategy": {
                 "stage": "generate",
                 "current_mode": "template_merge_v1",
-                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/mit/smc 方法标记，再由模板合并生成 ctl_main.c。",
+                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/smc/ladrc 方法标记，再由模板合并生成 ctl_main.c（mit 尚未实现）。",
                 "future_modes": ["full_controller_generation", "disturbance_observer", "smc"],
             },
             "optimize_policy": "shared_metrics_shared_scoring",
@@ -245,7 +245,7 @@ def candidate_design_profile(index: int) -> dict[str, Any]:
             "generation_strategy": {
                 "stage": "generate",
                 "current_mode": "template_merge_v1",
-                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/mit/smc 方法标记，再由模板合并生成 ctl_main.c。",
+                "current_scope": "当前稳定生成器主要选择 current_loop + mech_loop 及 pid/smc/ladrc 方法标记，再由模板合并生成 ctl_main.c（mit 尚未实现）。",
                 "future_modes": ["full_controller_generation", "filtering", "ramp_limit"],
             },
             "optimize_policy": "shared_metrics_shared_scoring",

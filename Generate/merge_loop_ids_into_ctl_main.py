@@ -4,6 +4,16 @@ Behavior by mech property:
 - mech + pid: C uses Example1 style, H uses Example2 style, paras uses Example3 style.
 - mech + smc: C/H/paras use Example4 style.
 - pid and smc are treated as mutually exclusive.
+
+Hardware bring-up support (all modes, when a current loop is selected):
+- ctl_main.c "Encoder Binding" / "Enable" sections get BUILD_LEVEL branches
+  (1 voltage open loop, 2 IF current loop, 3 current loop on the encoder angle,
+  >3 the generated controller), see build_c_sections().
+- ctl_main.h "Motor Control" section: speed/position controller steps are only
+  compiled for BUILD_LEVEL > 3; the section sits inside the template's
+  ``if (flag_system_running)`` block and inherits its indentation.
+- paras.h current-loop parameters are CUR_KP_SCALE / CUR_KI_SCALE, factors on the
+  GMP auto-tuned PI gains (see Setup_Motor_Current() in Example/ctl_main.c).
 """
 from __future__ import annotations
 
@@ -21,6 +31,27 @@ def replace_section(text: str, start_marker: str, end_marker: str, insert_lines:
     before = text[: start_idx + len(start_marker)]
     after = text[end_idx:]
     return before + "\n" + "".join(insert_lines) + after
+
+
+def marker_indent(text: str, marker: str) -> str:
+    """Return the indentation of the line that holds ``marker`` (without its own leading blanks)."""
+    idx = text.find(marker)
+    if idx == -1:
+        raise RuntimeError(f"marker not found: {marker}")
+    line_start = text.rfind("\n", 0, idx) + 1
+    prefix = text[line_start:idx]
+    if prefix.strip():
+        raise RuntimeError(f"marker is not at the start of its line: {marker}")
+    return prefix
+
+
+def replace_indented_section(text: str, start_body: str, end_body: str, insert_lines: List[str]) -> str:
+    """Like replace_section(), but the markers may have any indentation.
+
+    ``start_body`` / ``end_body`` are the markers without indentation, e.g. "// Start Motor Control".
+    """
+    indent = marker_indent(text, start_body)
+    return replace_section(text, indent + start_body, indent + end_body, insert_lines)
 
 
 def activate_commented_section(text: str, start_marker: str, end_marker: str) -> str:
@@ -106,6 +137,8 @@ def activate_smc_in_c(ctext: str, mech_mode: str) -> str:
     ctext = activate_commented_section(ctext, "// Start SMC Mech Func Decl", "// End SMC Mech Func Decl")
     ctext = activate_commented_section(ctext, "// Start SMC Mech Clear", "// End SMC Mech Clear")
     ctext = activate_commented_section(ctext, "// Start SMC Mech Setup", "// End SMC Mech Setup")
+    # clear_all_controllers() disables the SMC controller; ctl_enable_pwm() switches it on again.
+    ctext = activate_commented_section(ctext, "// Start SMC Mech Enable", "// End SMC Mech Enable")
     return ctext
 
 
@@ -190,6 +223,19 @@ def detect_mech_mode(loop_items: List[dict]) -> str:
     return "none"
 
 
+def require_supported_mech(loop_items: List[dict], mech_mode: str) -> None:
+    """Refuse a mechanical loop whose method has no template branch (e.g. mit).
+
+    Without this the PID branch is taken while the PID blocks stay commented out, and the generated
+    ctl_main.c references an undeclared mech_ctrl.
+    """
+    if has_mech(loop_items) and mech_mode == "none":
+        props = [loop_props(item) for item in loop_items if "mech" in loop_name(item) or "mech" in loop_id(item)]
+        raise ValueError(
+            f"mech_loop method not supported by the template merge: {props}; supported: pid, smc, ladrc"
+        )
+
+
 def mech_control_kind(loop_items: List[dict]) -> str:
     """Pick velocity/position mode for Example1 mech enable line."""
     for item in loop_items:
@@ -229,28 +275,73 @@ def replace_define_motion_controller(text: str, lines: List[str]) -> str:
     return replace_section(text, "// Start Define Motion Controller", "// End Define Motion Controller", lines)
 
 
+_FOC_ATTACH_RAMP = (
+    "    ctl_attach_foc_core_port(&mtr_ctrl, &iuvw.control_port, &udc.control_port, &rg.enc, &spd_enc.encif);\n"
+)
+_FOC_ATTACH_ENCODER = (
+    "    ctl_attach_foc_core_port(&mtr_ctrl, &iuvw.control_port, &udc.control_port, &pos_enc.encif, &spd_enc.encif);\n"
+)
+
+
+def build_level_bind_lines(input_kind: str) -> List[str]:
+    """Current-loop angle source per BUILD_LEVEL (levels 1/2 always use the ramp generator)."""
+    if input_kind == "simulate_speed":
+        # The generated architecture itself runs on the ramp angle: same source at every level.
+        return [_FOC_ATTACH_RAMP]
+    return [
+        "#if BUILD_LEVEL <= 2\n",
+        "    // Bring-up levels 1/2: angle comes from the ramp generator (VF / IF), encoder not used.\n",
+        _FOC_ATTACH_RAMP,
+        "#else\n",
+        _FOC_ATTACH_ENCODER,
+        "#endif // BUILD_LEVEL\n",
+    ]
+
+
+def build_level_enable_lines(input_kind: str, generated_enable_lines: List[str]) -> List[str]:
+    """Wrap the generated enable lines into BUILD_LEVEL 1~3 bring-up branches.
+
+    Level > 3 keeps the generated lines unchanged, so the single
+    ctl_set_*_target_velocity() call stays where the target-speed sync regex expects it.
+    """
+    if input_kind == "simulate_speed":
+        level3_text = "the ramp angle, as used by the generated controller."
+    else:
+        level3_text = "the encoder angle. Checks encoder direction and offset."
+    lines = [
+        "#if BUILD_LEVEL == 1\n",
+        "    // Level 1: voltage open loop with the ramp angle. Checks PWM, gate driver and current-sense\n",
+        "    // polarity. Keep the voltage small: a low-resistance motor draws several amps at standstill\n",
+        "    // from a few percent of the base voltage.\n",
+        "    ctl_disable_foc_core_current_ctrl(&mtr_ctrl);\n",
+        "    ctl_set_foc_core_vdq_ref(&mtr_ctrl, real2ctrl(0.02), real2ctrl(0.0));\n",
+        "#elif BUILD_LEVEL == 2\n",
+        "    // Level 2: current closed loop with the ramp angle (IF). Checks current-loop gains and sensing.\n",
+        "    ctl_enable_foc_core_current_ctrl(&mtr_ctrl);\n",
+        "    ctl_set_foc_core_idq_ref(&mtr_ctrl, real2ctrl(0.1), real2ctrl(0.1));\n",
+        "#elif BUILD_LEVEL == 3\n",
+        f"    // Level 3: current closed loop with {level3_text}\n",
+        "    ctl_enable_foc_core_current_ctrl(&mtr_ctrl);\n",
+        "    ctl_set_foc_core_idq_ref(&mtr_ctrl, real2ctrl(0.0), real2ctrl(0.1));\n",
+        "#else\n",
+    ]
+    lines.extend(generated_enable_lines)
+    lines.append("#endif // BUILD_LEVEL\n")
+    return lines
+
+
 def build_c_sections(loop_items: List[dict], mech_mode: str) -> tuple[List[str], List[str], List[str]]:
     init_lines: List[str] = []
     bind_lines: List[str] = []
     enable_lines: List[str] = []
 
+    with_current = has_current(loop_items)
+    input_kind = current_input_kind(loop_items)
+
     # current loop from Example1
-    for item in loop_items:
-        name = loop_name(item)
-        props = loop_props(item)
-        if "current" not in name and "current" not in loop_id(item):
-            continue
+    if with_current:
         add_unique(init_lines, "    Setup_Motor_Current();\n")
-        if current_input_kind(loop_items) == "simulate_speed":
-            add_unique(
-                bind_lines,
-                "    ctl_attach_foc_core_port(&mtr_ctrl, &iuvw.control_port, &udc.control_port, &rg.enc, &spd_enc.encif);\n",
-            )
-        else:
-            add_unique(
-                bind_lines,
-                "    ctl_attach_foc_core_port(&mtr_ctrl, &iuvw.control_port, &udc.control_port, &pos_enc.encif, &spd_enc.encif);\n",
-            )
+        bind_lines.extend(build_level_bind_lines(input_kind))
         add_unique(enable_lines, "    ctl_enable_foc_core_current_ctrl(&mtr_ctrl);\n")
 
     # mech loop by mode
@@ -276,6 +367,9 @@ def build_c_sections(loop_items: List[dict], mech_mode: str) -> tuple[List[str],
                 add_unique(enable_lines, "    ctl_set_mech_target_velocity(&mech_ctrl, 0.1);\n")
             else:
                 add_unique(enable_lines, "    ctl_set_mech_ctrl_mode(&mech_ctrl, MECH_MODE_POSITION);\n")
+
+    if with_current:
+        enable_lines = build_level_enable_lines(input_kind, enable_lines)
 
     return init_lines, bind_lines, enable_lines
 
@@ -305,30 +399,32 @@ def generate_header(template_text: str, loop_items: List[dict], mech_mode: str) 
             "#include <ctl/component/motor_control/mechanical_loop/basic_mech_ctrl.h>",
         )
 
-    # Motor Control section: finish mech checks first, then current
+    # Motor Control section: finish mech checks first, then current.
+    # The section's indentation follows the template (it sits inside ``if (flag_system_running)``).
+    indent = marker_indent(htext, "// Start Motor Control")
     lines: List[str] = []
-    indent = "        "
     if has_mech(loop_items):
+        # The speed / position controller only runs in the full build; levels 1~3 drive the current
+        # loop from the references set in ctl_main.c.
+        lines.append("#if BUILD_LEVEL > 3\n")
         if mech_mode == "smc":
             lines.append(f"{indent}ctl_step_smc_mech_ctrl(&smc_ctrl, smc_target_revs, smc_target_angle_pu, smc_vel_ref_pu, smc_acc_ref_pu);\n")
             lines.append("\n")
             lines.append(f"{indent}ctl_set_foc_core_idq_ref(&mtr_ctrl, 0, ctl_get_smc_mech_cmd(&smc_ctrl));\n")
-            lines.append("\n")
         elif mech_mode == "ladrc_spd":
             lines.append(f"{indent}ctl_step_ladrc_spd_ctrl(&ladrc_spd_ctrl);\n")
             lines.append("\n")
             lines.append(f"{indent}ctl_set_foc_core_idq_ref(&mtr_ctrl, 0, ctl_get_ladrc_spd_cmd(&ladrc_spd_ctrl));\n")
-            lines.append("\n")
         elif mech_mode == "ladrc_pos":
             lines.append(f"{indent}ctl_step_ladrc_pos_ctrl(&ladrc_pos_ctrl, 0, real2ctrl(0.0f), real2ctrl(0.0f), real2ctrl(0.0f));\n")
             lines.append("\n")
             lines.append(f"{indent}ctl_set_foc_core_idq_ref(&mtr_ctrl, 0, ctl_get_ladrc_pos_cmd(&ladrc_pos_ctrl));\n")
-            lines.append("\n")
         else:
             lines.append(f"{indent}ctl_step_mech_ctrl(&mech_ctrl);\n")
             lines.append("\n")
             lines.append(f"{indent}ctl_set_foc_core_idq_ref(&mtr_ctrl, 0, ctl_get_mech_cmd(&mech_ctrl));\n")
-            lines.append("\n")
+        lines.append("#endif // BUILD_LEVEL > 3\n")
+        lines.append("\n")
 
     if has_current(loop_items):
         lines.append(f"{indent}ctl_step_foc_core(&mtr_ctrl);\n")
@@ -337,7 +433,7 @@ def generate_header(template_text: str, loop_items: List[dict], mech_mode: str) 
     if not lines:
         lines.append(f"{indent}// controller body disabled by generated architecture\n")
 
-    htext = replace_section(htext, "        // Start Motor Control", "        // End Motor Control", lines)
+    htext = replace_indented_section(htext, "// Start Motor Control", "// End Motor Control", lines)
     return htext
 
 
@@ -349,6 +445,10 @@ def generate_paras(template_text: str, mech_mode: str) -> str:
     TORQUE_CONST, OMEGA_BASE, I_BASE) are written directly into
     ctl_main.c via the controller setup functions — they never appear in
     paras.h and are therefore invisible to the tuning agent.
+
+    The current loop is tuned through CUR_KP_SCALE / CUR_KI_SCALE: factors on the
+    gains GMP derives from the motor model (Setup_Motor_Current()), so 1.0 is a
+    sound start for any motor and base values.
     """
     insert_lines: List[str] = []
 
@@ -358,9 +458,9 @@ def generate_paras(template_text: str, mech_mode: str) -> str:
             "#define TARGET_BW 30.0f\n",
             "#define DIST_REJECT_TORQUE 2.0f\n",
             "\n",
-            "// Current loop PI gains\n",
-            "#define CUR_KP 1.0f\n",
-            "#define CUR_KI 1200.0f\n",
+            "// Current loop: factors on the GMP auto-tuned PI gains (1.0 = auto-tuned)\n",
+            "#define CUR_KP_SCALE 1.0f\n",
+            "#define CUR_KI_SCALE 1.0f\n",
             "\n",
             "// Limits\n",
             "#define CUR_LIMIT 1.0f\n",
@@ -371,9 +471,9 @@ def generate_paras(template_text: str, mech_mode: str) -> str:
             "#define TARGET_WC 5.0f\n",
             "#define TARGET_WO 50.0f\n",
             "\n",
-            "// Current loop PI gains\n",
-            "#define CUR_KP 1.0f\n",
-            "#define CUR_KI 1200.0f\n",
+            "// Current loop: factors on the GMP auto-tuned PI gains (1.0 = auto-tuned)\n",
+            "#define CUR_KP_SCALE 1.0f\n",
+            "#define CUR_KI_SCALE 1.0f\n",
             "\n",
             "// Limits\n",
             "#define SPEED_LIMIT 1.0f\n",
@@ -388,8 +488,9 @@ def generate_paras(template_text: str, mech_mode: str) -> str:
             "#define VEL_KP 6.0f\n",
             "#define VEL_KI 30.0f\n",
             "\n",
-            "#define CUR_KP 1.0f\n",
-            "#define CUR_KI 1200.0f\n",
+            "// Current loop: factors on the GMP auto-tuned PI gains (1.0 = auto-tuned)\n",
+            "#define CUR_KP_SCALE 1.0f\n",
+            "#define CUR_KI_SCALE 1.0f\n",
             "\n",
             "#define SPEED_LIMIT 1.0f\n",
             "#define SPEED_SLOPE_LIMIT 0.7f\n",
@@ -425,6 +526,7 @@ def main(
     payload = json.loads(loop_ids_path.read_text(encoding="utf-8-sig"))
     loops = payload.get("selected_loops") or []
     mech_mode = detect_mech_mode(loops)
+    require_supported_mech(loops, mech_mode)
 
     # C generation
     ctext = template_path.read_text(encoding="utf-8")

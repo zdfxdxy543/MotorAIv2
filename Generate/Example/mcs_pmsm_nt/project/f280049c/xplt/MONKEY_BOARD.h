@@ -29,7 +29,7 @@ extern "C"
 //-------------------------------------------------------------------------------------------------
 
 #define MY_BOARD_NAME                 "MONKEY TREASURE"
-#define MY_BOARD_GATE_DRIVER_IC       "IR2108"
+#define MY_BOARD_GATE_DRIVER_IC       "IR2136"
 #define MY_BOARD_MOSFET_PART_NUMBER   "IRLR3110"
 #define MY_BOARD_CURRENT_SENSOR_MODEL "Shunt + LMV324"
 #define MY_BOARD_THERMAL_SENSOR_MODEL "NULL"
@@ -44,7 +44,7 @@ extern "C"
 #define MY_BOARD_VBUS_MAX_V         (64.0f) // Maximum DC bus operating voltage (V)
 #define MY_BOARD_CURRENT_MAX_RMS_A  (30.0f) // Maximum continuous phase current (RMS, A)
 #define MY_BOARD_CURRENT_MAX_PEAK_A (50.0f) // Maximum allowed peak phase current (Peak, A)
-#define MY_BOARD_TEMP_MAX_C         (85.0f) // Maximum allowed operating temperature of the power stage (��C)
+#define MY_BOARD_TEMP_MAX_C         (85.0f) // Maximum allowed operating temperature of the power stage (degC)
 
 //=================================================================================================
 // Section 3: Sensing Topology Configuration
@@ -62,6 +62,21 @@ extern "C"
 #define MY_BOARD_DCBUS_VOLTAGE_SENSE_TYPE  (1) // VS_TYPE_PHASE_GND
 #define MY_BOARD_DCBUS_CURRENT_SENSE_TYPE  (SENSOR_NONE) // SENSOR_NONE
 #define MY_BOARD_THERMAL_SENSE_TYPE        (THERMAL_SENSOR_NTC) // THERMAL_SENSOR_NTC
+
+//--- 3.2: Gate Drive and PWM Interface ---
+// Schematic (Launch-XL dual motor, inverter U5): IR2136 HIN1-3 / LIN1-3 are active LOW and are driven
+// directly by the LaunchPad pins: J4.40 GPIO10 EPWM6A -> HIN1, J4.39 GPIO11 EPWM6B -> LIN1,
+// GPIO8/9 EPWM5 -> HIN2/LIN2, GPIO4/5 EPWM3 -> HIN3/LIN3.
+// Required SysConfig (verified on hardware 2026-11-03):
+//   - dead band mode ALC (RED output inverted, FED output not inverted). With AHC every switching edge
+//     commands both switches of a leg on for the dead-band time.
+//   - With the action qualifier CAU -> high, CAD -> low, the high side conducts around TBCTR = PERIOD and
+//     the low side around TBCTR = 0. The ADC SOCs are triggered by EPWM6 SOCA (phase U) at TBCTR = 0.
+//     Sampling at PERIOD reads only the decaying tail of the sense-amplifier filter (about 10 % of the
+//     real current), and the current loop then drives the real current about 10 times too high.
+#define MY_BOARD_GATE_INPUT_ACTIVE_LOW (1) // 1: gate driver inputs active low (IR2136, driven directly)
+#define MY_BOARD_PWM_A_DRIVES_LOW_SIDE (0) // 0: EPWMxA -> HIN, EPWMxB -> LIN (schematic); 1: swapped
+
 //=================================================================================================
 // Section 4: Sensing Circuit Parameters
 // Description: This section defines the detailed electrical parameters of all sensing circuits.
@@ -71,7 +86,9 @@ extern "C"
 #if (MY_BOARD_PH_CURRENT_SENSE_TYPE == SENSOR_TYPE_SHUNT) // SENSOR_TYPE_SHUNT
 // If using a shunt resistor, define the following parameters:
 #define MY_BOARD_PH_SHUNT_RESISTANCE_OHM (0.005f) // Resistance of the shunt resistor (Ohm)
-#define MY_BOARD_PH_CSA_GAIN_V_V         (20.0f)  // Gain of the Current Sense Amplifier (CSA) (V/V)
+#define MY_BOARD_PH_CSA_GAIN_V_V         (11.0f)  // 22 kOhm / (1 kOhm + 1 kOhm); 0.055 V/A with the 5 mOhm shunt
+// R50/R53 (U8.1, phase U) and R51/R54 (U8.2, phase V) are fitted as 22 kOhm (the schematic says
+// 10 kOhm, which would give a gain of 5). Confirmed by the user 2026-11-03.
 #define MY_BOARD_PH_CSA_BIAS_V           (1.65f)  // Bias voltage of the amplifier's output (V)
 #elif (MY_BOARD_PH_CURRENT_SENSE_TYPE == 2 ||                                                                          \
        MY_BOARD_PH_CURRENT_SENSE_TYPE == 3)           // SENSOR_TYPE_HALL or SENSOR_TYPE_DIRECT
@@ -80,6 +97,18 @@ extern "C"
 #define MY_BOARD_PH_CURRENT_ZERO_BIAS_V      (2.5f)   // Sensor output voltage at zero current (V)
 #endif
 #define MY_BOARD_PH_CURRENT_SENSE_POLE_HZ (100.0e3f) // Filter bandwidth of the signal path (Hz)
+
+// Polarity of the phase-current amplifier output.
+// 0: output rises when phase current flows from the inverter into the motor; 1: output falls.
+// Schematic: shunts R6 (phase U) / R7 (phase V) between the low-side source (IPHA / IPHB) and COM; phase W
+// has no shunt (two-phase sensing). U8.1: Vout = VREF + 5 * (V_COM - V_IPHA) = VREF + 5 * R * i, so the
+// output rises with positive phase current -> 0.
+#define MY_BOARD_PH_CSA_INVERTING (0)
+
+// Low-side shunts: the current is only valid while the low-side switch of the phase conducts, so the ADC
+// SOC must sit in the middle of the low-side on-time (zero vector 000); see 3.2. The sense-amplifier filter
+// capacitors (220 pF in the schematic) were reduced on this board on 2026-11-03 so that the amplifier
+// settles well inside the low-side window.
 
 //--- 4.2: Phase Voltage Sensing ---
 #if (MY_BOARD_PH_VOLTAGE_SENSE_TYPE != 0) // Not SENSOR_NONE
@@ -92,7 +121,7 @@ extern "C"
 
 //--- 4.3: DC Bus Voltage Sensing ---
 #if (MY_BOARD_DCBUS_VOLTAGE_SENSE_TYPE != 0)           // Not SENSOR_NONE
-#define MY_BOARD_DCBUS_VOLTAGE_SENSE_GAIN    (0.02272f) // Gain of the voltage sensing circuit (V/V)
+#define MY_BOARD_DCBUS_VOLTAGE_SENSE_GAIN    (0.020833f) // Gain of the voltage sensing circuit (V/V)
 #define MY_BOARD_DCBUS_VOLTAGE_SENSE_BIAS_V  (0.0f)    // Bias of the voltage sensing circuit (V)
 #define MY_BOARD_DCBUS_VOLTAGE_SENSE_POLE_HZ (1628.56f)  // Filter bandwidth of the signal path (Hz)
 #endif
@@ -118,11 +147,11 @@ extern "C"
 #define MY_BOARD_THERMAL_PULLUP_RESISTANCE_OHM (10000.0f) // Pull-up resistor in the NTC voltage divider circuit (Ohm)
 #define MY_BOARD_THERMAL_NTC_BETA_VALUE        (3950.0f)  // Beta value of the NTC (K)
 #define MY_BOARD_THERMAL_NTC_NOMINAL_R_OHM     (10000.0f) // Nominal resistance of the NTC at nominal temperature (Ohm)
-#define MY_BOARD_THERMAL_NTC_NOMINAL_TEMP_C    (25.0f)    // Nominal temperature of the NTC (��C)
+#define MY_BOARD_THERMAL_NTC_NOMINAL_TEMP_C    (25.0f)    // Nominal temperature of the NTC (degC)
 #elif (MY_BOARD_THERMAL_SENSE_TYPE == 3)                  // THERMAL_SENSOR_IC
 // If using an IC temperature sensor, define the following parameters:
-#define MY_BOARD_THERMAL_IC_SENSITIVITY_MV_C (10.0f)      // Sensor sensitivity (mV/��C)
-#define MY_BOARD_THERMAL_IC_OFFSET_V         (0.5f)       // Sensor output voltage at 0��C (V)
+#define MY_BOARD_THERMAL_IC_SENSITIVITY_MV_C (10.0f)      // Sensor sensitivity (mV/degC)
+#define MY_BOARD_THERMAL_IC_OFFSET_V         (0.5f)       // Sensor output voltage at 0degC (V)
 #endif
 
 #ifdef __cplusplus

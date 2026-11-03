@@ -186,6 +186,10 @@ _ENUM_OVERRIDE = {
     "MY_BOARD_PH_VOLTAGE_SENSE_TYPE":     {0: "0", 1: "1", 2: "2"},
     "MY_BOARD_DCBUS_VOLTAGE_SENSE_TYPE":  {0: "0", 1: "1", 2: "2"},
     "MY_BOARD_THERMAL_SENSE_TYPE":        {1: "THERMAL_SENSOR_NTC", 2: "THERMAL_SENSOR_PTC", 3: "THERMAL_SENSOR_IC"},
+    # plain 0/1 flags, not sensor enums
+    "MY_BOARD_GATE_INPUT_ACTIVE_LOW":     {0: "0", 1: "1"},
+    "MY_BOARD_PWM_A_DRIVES_LOW_SIDE":     {0: "0", 1: "1"},
+    "MY_BOARD_PH_CSA_INVERTING":          {0: "0", 1: "1"},
 }
 
 def _enum_name(macro: str, value: int) -> str:

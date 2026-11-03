@@ -59,6 +59,8 @@ _LADRC_TUNABLE: set[str] = {
     "TARGET_WO",
     "CUR_LIMIT",
     "SPEED_SLOPE_LIMIT",
+    "CUR_KP_SCALE",
+    "CUR_KI_SCALE",
     "CUR_KP",
     "CUR_KI",
 }
@@ -71,6 +73,8 @@ _SMC_TUNABLE: set[str] = {
     "TARGET_BW",
     "DIST_REJECT_TORQUE",
     "CUR_LIMIT",
+    "CUR_KP_SCALE",
+    "CUR_KI_SCALE",
     "CUR_KP",
     "CUR_KI",
 }

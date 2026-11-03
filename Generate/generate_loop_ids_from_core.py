@@ -50,8 +50,7 @@ def infer_mech_method(requirement: str) -> str:
     low_req = (requirement or "").lower()
     if " smc" in f" {low_req}" or "滑模" in requirement:
         return "smc"
-    if " mit" in f" {low_req}" or " model-in-the-loop" in low_req or "模型在环" in requirement:
-        return "mit"
+    # "mit" is not implemented by the template merge yet (see controller_loop_id_exporter.MECH_METHODS)
     if " ladrc" in f" {low_req}" or "adrc" in low_req or "自抗扰" in requirement or "线性自抗扰" in requirement:
         return "ladrc"
     if " pid" in f" {low_req}" or "比例积分" in requirement:

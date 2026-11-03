@@ -90,6 +90,15 @@ BOARD_PARAM_DEFS: list[BoardParamDef] = [
     BoardParamDef("MY_BOARD_THERMAL_SENSE_TYPE",        "温度传感类型",     "Therm_Type",
                   "", BoardParamCategory.TOPOLOGY, kind=ParamKind.INT, decimals=0, min_val=0, max_val=3),
 
+    # ---- Gate drive / PWM interface and current-sense polarity (int, 0/1) ----
+    # Used by the F280049C project check (dead-band mode, ADC SOC point) and by ctrl_settings.h.
+    BoardParamDef("MY_BOARD_GATE_INPUT_ACTIVE_LOW",     "栅极驱动输入低有效", "Gate_ActLow",
+                  "", BoardParamCategory.TOPOLOGY, kind=ParamKind.INT, decimals=0, min_val=0, max_val=1),
+    BoardParamDef("MY_BOARD_PWM_A_DRIVES_LOW_SIDE",     "PWM A 路驱动下管",   "PWM_A_Low",
+                  "", BoardParamCategory.TOPOLOGY, kind=ParamKind.INT, decimals=0, min_val=0, max_val=1),
+    BoardParamDef("MY_BOARD_PH_CSA_INVERTING",          "相电流放大器反相",   "CSA_Invert",
+                  "", BoardParamCategory.TOPOLOGY, kind=ParamKind.INT, decimals=0, min_val=0, max_val=1),
+
     # ---- Sensing Circuit: Phase Current (float) ----
     BoardParamDef("MY_BOARD_PH_SHUNT_RESISTANCE_OHM",  "采样电阻",       "R_shunt",
                   "Ω", BoardParamCategory.CIRCUIT, decimals=4, min_val=0.0001, max_val=100,

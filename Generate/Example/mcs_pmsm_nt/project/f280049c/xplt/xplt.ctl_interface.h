@@ -33,9 +33,16 @@ GMP_STATIC_INLINE void ctl_input_callback(void)
     uuvw_src[phase_V] = ADC_readResult(INV_UV_RESULT_BASE, INV_UV);
     uuvw_src[phase_W] = ADC_readResult(INV_UW_RESULT_BASE, INV_UW);
 
+#if defined(CTRL_INVERTER_CURRENT_INVERT) && (CTRL_INVERTER_CURRENT_INVERT == 1)
+    // inverting current-sense amplifier: mirror around mid-scale (see ctrl_settings.h)
+    iuvw_src[phase_U] = (adc_gt)(4095U - ADC_readResult(INV_IU_RESULT_BASE, INV_IU));
+    iuvw_src[phase_V] = (adc_gt)(4095U - ADC_readResult(INV_IV_RESULT_BASE, INV_IV));
+    iuvw_src[phase_W] = (adc_gt)(4095U - ADC_readResult(INV_IW_RESULT_BASE, INV_IW));
+#else
     iuvw_src[phase_U] = ADC_readResult(INV_IU_RESULT_BASE, INV_IU);
     iuvw_src[phase_V] = ADC_readResult(INV_IV_RESULT_BASE, INV_IV);
     iuvw_src[phase_W] = ADC_readResult(INV_IW_RESULT_BASE, INV_IW);
+#endif // CTRL_INVERTER_CURRENT_INVERT
 
     udc_src = ADC_readResult(INV_VBUS_RESULT_BASE, INV_VBUS);
 //    idc_src = ADC_readResult(INV_IBUS_RESULT_BASE, INV_IBUS);
@@ -115,7 +122,9 @@ GMP_STATIC_INLINE void ctl_fast_enable_output()
     EPWM_clearTripZoneFlag(PHASE_V_BASE, EPWM_TZ_FORCE_EVENT_OST);
     EPWM_clearTripZoneFlag(PHASE_W_BASE, EPWM_TZ_FORCE_EVENT_OST);
 
-    clear_all_controllers();
+    // Controllers are cleared by ctl_enable_pwm() (src/ctl_main.c) before this call. Clearing them here
+    // as well would switch off controllers that ctl_enable_pwm() enables afterwards (SMC).
+    //    clear_all_controllers();
 
     // PWM enable
     GPIO_WritePin(PWM_ENABLE_PORT, 1);
