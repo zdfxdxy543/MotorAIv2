@@ -1,4 +1,4 @@
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 #include <ctl/component/intrinsic/continuous/track_pid.h>
 
@@ -7,10 +7,10 @@ void ctl_init_tracking_continuous_pid(ctl_tracking_continuous_pid_t* tp, paramet
                                       parameter_gt slope_min, uint32_t division, parameter_gt fs)
 {
     // 1. Error prevention engineering
-    gmp_base_assert(slope_min < slope_max);
-    gmp_base_assert(sat_min < sat_max);
-    gmp_base_assert(fs > 0.0f);
-    gmp_base_assert(division >= 1);
+    gmp_ctl_assert(slope_min < slope_max);
+    gmp_ctl_assert(sat_min < sat_max);
+    gmp_ctl_assert(fs > 0.0f);
+    gmp_ctl_assert(division >= 1);
 
     // 2. Calculate EFFECTIVE execution frequency
     parameter_gt effective_fs = fs / (parameter_gt)division;
@@ -38,10 +38,10 @@ void ctl_set_tracking_continuous_pid_filter(ctl_tracking_continuous_pid_t* tp, p
 
     if (Tf <= 0.0f)
     {
-        tp->pid.alpha_d = float2ctrl(1.0f); // Disable filtering
+        tp->pid.alpha_d = CTL_CTRL_CONST_1; // Disable filtering
     }
     else
     {
-        tp->pid.alpha_d = float2ctrl((1.0f / effective_fs) / (Tf + (1.0f / effective_fs)));
+        tp->pid.alpha_d = real2ctrl((1.0f / effective_fs) / (Tf + (1.0f / effective_fs)));
     }
 }

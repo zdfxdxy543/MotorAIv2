@@ -1,4 +1,4 @@
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // Pole Zero controller
@@ -49,7 +49,7 @@ static void _multiply_den_poly2_poly1(const parameter_gt p2[2], const parameter_
 static void _calc_poly2_coeffs(parameter_gt r1_hz, parameter_gt r2_hz, int is_complex, parameter_gt fs,
                                parameter_gt coeffs[3])
 {
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     parameter_gt c0, c1;
     if (is_complex)
@@ -81,10 +81,10 @@ static void _calc_poly2_coeffs(parameter_gt r1_hz, parameter_gt r2_hz, int is_co
 /*---------------------------------------------------------------------------*/
 void ctl_init_1p1z(ctrl_1p1z_t* c, parameter_gt gain, parameter_gt f_z, parameter_gt f_p, parameter_gt fs)
 {
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
-    parameter_gt Kz = tanf(CTL_PARAM_CONST_PI * f_z / fs);
-    parameter_gt Kp = tanf(CTL_PARAM_CONST_PI * f_p / fs);
+    parameter_gt Kz = param_tan(CTL_PARAM_CONST_PI * f_z / fs);
+    parameter_gt Kp = param_tan(CTL_PARAM_CONST_PI * f_p / fs);
 
     parameter_gt den_norm = Kp + 1.0f;
     if (den_norm < 1e-9f)
@@ -99,9 +99,9 @@ void ctl_init_1p1z(ctrl_1p1z_t* c, parameter_gt gain, parameter_gt f_z, paramete
     // 修复 2：为了补偿零极点带来的固有衰减/放大，必须用乘法！
     parameter_gt final_gain = gain * dc_gain_comp;
 
-    c->coef_b[0] = float2ctrl(b0 * final_gain);
-    c->coef_b[1] = float2ctrl(b1 * final_gain);
-    c->coef_a[0] = float2ctrl(-a1);
+    c->coef_b[0] = real2ctrl(b0 * final_gain);
+    c->coef_b[1] = real2ctrl(b1 * final_gain);
+    c->coef_a[0] = real2ctrl(-a1);
 
     ctl_clear_1p1z(c);
 }
@@ -112,7 +112,7 @@ void ctl_init_1p1z(ctrl_1p1z_t* c, parameter_gt gain, parameter_gt f_z, paramete
 void ctl_init_2p2z_real(ctrl_2p2z_t* c, parameter_gt gain, parameter_gt f_z1, parameter_gt f_z2, parameter_gt f_p1,
                         parameter_gt f_p2, parameter_gt fs)
 {
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     parameter_gt num_poly_z[3], den_poly_z[3];
     _calc_poly2_coeffs(f_z1, f_z2, 0, fs, num_poly_z);
@@ -127,11 +127,11 @@ void ctl_init_2p2z_real(ctrl_2p2z_t* c, parameter_gt gain, parameter_gt f_z1, pa
         dc_gain_comp = 1.0f;
     parameter_gt final_gain = gain * dc_gain_comp;
 
-    c->coef_b[0] = float2ctrl(num_poly_z[0] * norm * final_gain);
-    c->coef_b[1] = float2ctrl(num_poly_z[1] * norm * final_gain);
-    c->coef_b[2] = float2ctrl(num_poly_z[2] * norm * final_gain);
-    c->coef_a[0] = float2ctrl(a1);
-    c->coef_a[1] = float2ctrl(a2);
+    c->coef_b[0] = real2ctrl(num_poly_z[0] * norm * final_gain);
+    c->coef_b[1] = real2ctrl(num_poly_z[1] * norm * final_gain);
+    c->coef_b[2] = real2ctrl(num_poly_z[2] * norm * final_gain);
+    c->coef_a[0] = real2ctrl(a1);
+    c->coef_a[1] = real2ctrl(a2);
 
     ctl_clear_2p2z(c);
 }
@@ -139,7 +139,7 @@ void ctl_init_2p2z_real(ctrl_2p2z_t* c, parameter_gt gain, parameter_gt f_z1, pa
 void ctl_init_2p2z_complex_zeros(ctrl_2p2z_t* c, parameter_gt gain, parameter_gt f_czr, parameter_gt f_czi,
                                  parameter_gt f_p1, parameter_gt f_p2, parameter_gt fs)
 {
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     parameter_gt num_poly_z[3], den_poly_z[3];
     _calc_poly2_coeffs(f_czr, f_czi, 1, fs, num_poly_z);
@@ -154,11 +154,11 @@ void ctl_init_2p2z_complex_zeros(ctrl_2p2z_t* c, parameter_gt gain, parameter_gt
         dc_gain_comp = 1.0f;
     parameter_gt final_gain = gain * dc_gain_comp;
 
-    c->coef_b[0] = float2ctrl(num_poly_z[0] * norm * final_gain);
-    c->coef_b[1] = float2ctrl(num_poly_z[1] * norm * final_gain);
-    c->coef_b[2] = float2ctrl(num_poly_z[2] * norm * final_gain);
-    c->coef_a[0] = float2ctrl(a1);
-    c->coef_a[1] = float2ctrl(a2);
+    c->coef_b[0] = real2ctrl(num_poly_z[0] * norm * final_gain);
+    c->coef_b[1] = real2ctrl(num_poly_z[1] * norm * final_gain);
+    c->coef_b[2] = real2ctrl(num_poly_z[2] * norm * final_gain);
+    c->coef_a[0] = real2ctrl(a1);
+    c->coef_a[1] = real2ctrl(a2);
 
     ctl_clear_2p2z(c);
 }
@@ -171,7 +171,7 @@ void ctl_init_3p3z_real(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt f_z1, pa
 {
     int i;
 
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     ctrl_2p2z_t sec1;
     ctrl_1p1z_t sec2;
@@ -195,9 +195,9 @@ void ctl_init_3p3z_real(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt f_z1, pa
     parameter_gt final_gain = gain * dc_gain_comp;
 
     for (i = 0; i < 4; ++i)
-        c->coef_b[i] = float2ctrl(b3[i] * final_gain);
+        c->coef_b[i] = real2ctrl(b3[i] * final_gain);
     for (i = 0; i < 3; ++i)
-        c->coef_a[i] = float2ctrl(a3[i]);
+        c->coef_a[i] = real2ctrl(a3[i]);
     ctl_clear_3p3z(c);
 }
 
@@ -207,7 +207,7 @@ void ctl_init_3p3z_complex_zeros(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt
 {
     int i;
 
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     ctrl_2p2z_t sec1;
     ctrl_1p1z_t sec2;
@@ -230,9 +230,9 @@ void ctl_init_3p3z_complex_zeros(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt
     parameter_gt final_gain = gain * dc_gain_comp;
 
     for (i = 0; i < 4; ++i)
-        c->coef_b[i] = float2ctrl(b3[i] * final_gain);
+        c->coef_b[i] = real2ctrl(b3[i] * final_gain);
     for (i = 0; i < 3; ++i)
-        c->coef_a[i] = float2ctrl(a3[i]);
+        c->coef_a[i] = real2ctrl(a3[i]);
     ctl_clear_3p3z(c);
 }
 
@@ -242,7 +242,7 @@ void ctl_init_3p3z_complex_poles(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt
 {
     int i;
 
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     ctrl_2p2z_t sec1;
     ctrl_1p1z_t sec2;
@@ -279,9 +279,9 @@ void ctl_init_3p3z_complex_poles(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt
     parameter_gt final_gain = gain * dc_gain_comp;
 
     for (i = 0; i < 4; ++i)
-        c->coef_b[i] = float2ctrl(b3[i] * final_gain);
+        c->coef_b[i] = real2ctrl(b3[i] * final_gain);
     for (i = 0; i < 3; ++i)
-        c->coef_a[i] = float2ctrl(a3[i]);
+        c->coef_a[i] = real2ctrl(a3[i]);
     ctl_clear_3p3z(c);
 }
 
@@ -291,7 +291,7 @@ void ctl_init_3p3z_complex_pair(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt 
 {
     int i;
 
-    gmp_base_assert(fs > 0.0f);
+    gmp_ctl_assert(fs > 0.0f);
 
     ctrl_2p2z_t complex_sec;
     ctrl_1p1z_t real_sec;
@@ -329,9 +329,9 @@ void ctl_init_3p3z_complex_pair(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt 
     parameter_gt final_gain = gain * (dc_gain_comp_c * dc_gain_comp_r);
 
     for (i = 0; i < 4; ++i)
-        c->coef_b[i] = float2ctrl(b3[i] * final_gain);
+        c->coef_b[i] = real2ctrl(b3[i] * final_gain);
     for (i = 0; i < 3; ++i)
-        c->coef_a[i] = float2ctrl(a3[i]);
+        c->coef_a[i] = real2ctrl(a3[i]);
     ctl_clear_3p3z(c);
 }
 
@@ -341,16 +341,16 @@ void ctl_init_3p3z_complex_pair(ctrl_3p3z_t* c, parameter_gt gain, parameter_gt 
 parameter_gt ctl_get_2p2z_gain(ctrl_2p2z_t* c, parameter_gt fs, parameter_gt f)
 {
     parameter_gt w = 2.0f * CTL_PARAM_CONST_PI * f / fs;
-    parameter_gt cos_w = cosf(w), sin_w = sinf(w);
-    parameter_gt cos_2w = cosf(2.0f * w), sin_2w = sinf(2.0f * w);
+    parameter_gt cos_w = param_cos(w), sin_w = param_sin(w);
+    parameter_gt cos_2w = param_cos(2.0f * w), sin_2w = param_sin(2.0f * w);
 
     parameter_gt num_real = c->coef_b[0] + c->coef_b[1] * cos_w + c->coef_b[2] * cos_2w;
     parameter_gt num_imag = -c->coef_b[1] * sin_w - c->coef_b[2] * sin_2w;
     parameter_gt den_real = 1.0f + c->coef_a[0] * cos_w + c->coef_a[1] * cos_2w;
     parameter_gt den_imag = -c->coef_a[0] * sin_w - c->coef_a[1] * sin_2w;
 
-    parameter_gt mag_num = sqrtf(num_real * num_real + num_imag * num_imag);
-    parameter_gt mag_den = sqrtf(den_real * den_real + den_imag * den_imag);
+    parameter_gt mag_num = param_sqrt(num_real * num_real + num_imag * num_imag);
+    parameter_gt mag_den = param_sqrt(den_real * den_real + den_imag * den_imag);
 
     return (mag_den < 1e-9f) ? 0.0f : (mag_num / mag_den);
 }
@@ -358,16 +358,16 @@ parameter_gt ctl_get_2p2z_gain(ctrl_2p2z_t* c, parameter_gt fs, parameter_gt f)
 parameter_gt ctl_get_2p2z_phase_lag(ctrl_2p2z_t* c, parameter_gt fs, parameter_gt f)
 {
     parameter_gt w = 2.0f * CTL_PARAM_CONST_PI * f / fs;
-    parameter_gt cos_w = cosf(w), sin_w = sinf(w);
-    parameter_gt cos_2w = cosf(2.0f * w), sin_2w = sinf(2.0f * w);
+    parameter_gt cos_w = param_cos(w), sin_w = param_sin(w);
+    parameter_gt cos_2w = param_cos(2.0f * w), sin_2w = param_sin(2.0f * w);
 
     parameter_gt num_real = c->coef_b[0] + c->coef_b[1] * cos_w + c->coef_b[2] * cos_2w;
     parameter_gt num_imag = -c->coef_b[1] * sin_w - c->coef_b[2] * sin_2w;
     parameter_gt den_real = 1.0f + c->coef_a[0] * cos_w + c->coef_a[1] * cos_2w;
     parameter_gt den_imag = -c->coef_a[0] * sin_w - c->coef_a[1] * sin_2w;
 
-    parameter_gt phase_num = atan2f(num_imag, num_real);
-    parameter_gt phase_den = atan2f(den_imag, den_real);
+    parameter_gt phase_num = param_atan2(num_imag, num_real);
+    parameter_gt phase_den = param_atan2(den_imag, den_real);
 
     return -(phase_num - phase_den);
 }
@@ -375,17 +375,17 @@ parameter_gt ctl_get_2p2z_phase_lag(ctrl_2p2z_t* c, parameter_gt fs, parameter_g
 parameter_gt ctl_get_3p3z_gain(ctrl_3p3z_t* c, parameter_gt fs, parameter_gt f)
 {
     parameter_gt w = 2.0f * CTL_PARAM_CONST_PI * f / fs;
-    parameter_gt cos_w = cosf(w), sin_w = sinf(w);
-    parameter_gt cos_2w = cosf(2.0f * w), sin_2w = sinf(2.0f * w);
-    parameter_gt cos_3w = cosf(3.0f * w), sin_3w = sinf(3.0f * w);
+    parameter_gt cos_w = param_cos(w), sin_w = param_sin(w);
+    parameter_gt cos_2w = param_cos(2.0f * w), sin_2w = param_sin(2.0f * w);
+    parameter_gt cos_3w = param_cos(3.0f * w), sin_3w = param_sin(3.0f * w);
 
     parameter_gt num_real = c->coef_b[0] + c->coef_b[1] * cos_w + c->coef_b[2] * cos_2w + c->coef_b[3] * cos_3w;
     parameter_gt num_imag = -c->coef_b[1] * sin_w - c->coef_b[2] * sin_2w - c->coef_b[3] * sin_3w;
     parameter_gt den_real = 1.0f + c->coef_a[0] * cos_w + c->coef_a[1] * cos_2w + c->coef_a[2] * cos_3w;
     parameter_gt den_imag = -c->coef_a[0] * sin_w - c->coef_a[1] * sin_2w - c->coef_a[2] * sin_3w;
 
-    parameter_gt mag_num = sqrtf(num_real * num_real + num_imag * num_imag);
-    parameter_gt mag_den = sqrtf(den_real * den_real + den_imag * den_imag);
+    parameter_gt mag_num = param_sqrt(num_real * num_real + num_imag * num_imag);
+    parameter_gt mag_den = param_sqrt(den_real * den_real + den_imag * den_imag);
 
     return (mag_den < 1e-9f) ? 0.0f : (mag_num / mag_den);
 }
@@ -393,17 +393,17 @@ parameter_gt ctl_get_3p3z_gain(ctrl_3p3z_t* c, parameter_gt fs, parameter_gt f)
 parameter_gt ctl_get_3p3z_phase_lag(ctrl_3p3z_t* c, parameter_gt fs, parameter_gt f)
 {
     parameter_gt w = 2.0f * CTL_PARAM_CONST_PI * f / fs;
-    parameter_gt cos_w = cosf(w), sin_w = sinf(w);
-    parameter_gt cos_2w = cosf(2.0f * w), sin_2w = sinf(2.0f * w);
-    parameter_gt cos_3w = cosf(3.0f * w), sin_3w = sinf(3.0f * w);
+    parameter_gt cos_w = param_cos(w), sin_w = param_sin(w);
+    parameter_gt cos_2w = param_cos(2.0f * w), sin_2w = param_sin(2.0f * w);
+    parameter_gt cos_3w = param_cos(3.0f * w), sin_3w = param_sin(3.0f * w);
 
     parameter_gt num_real = c->coef_b[0] + c->coef_b[1] * cos_w + c->coef_b[2] * cos_2w + c->coef_b[3] * cos_3w;
     parameter_gt num_imag = -c->coef_b[1] * sin_w - c->coef_b[2] * sin_2w - c->coef_b[3] * sin_3w;
     parameter_gt den_real = 1.0f + c->coef_a[0] * cos_w + c->coef_a[1] * cos_2w + c->coef_a[2] * cos_3w;
     parameter_gt den_imag = -c->coef_a[0] * sin_w - c->coef_a[1] * sin_2w - c->coef_a[2] * sin_3w;
 
-    parameter_gt phase_num = atan2f(num_imag, num_real);
-    parameter_gt phase_den = atan2f(den_imag, den_real);
+    parameter_gt phase_num = param_atan2(num_imag, num_real);
+    parameter_gt phase_den = param_atan2(den_imag, den_real);
 
     return -(phase_num - phase_den);
 }

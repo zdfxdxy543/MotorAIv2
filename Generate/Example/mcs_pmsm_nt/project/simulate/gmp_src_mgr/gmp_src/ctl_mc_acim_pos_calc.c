@@ -9,33 +9,37 @@
  * @copyright Copyright GMP(c) 2024
  */
 
-#include <gmp_core.h>
-
-//////////////////////////////////////////////////////////////////////////
-// acm speed calculator (slip observer)
+#include <ctl/math_block/gmp_math.h>
 
 #include <ctl/component/motor_control/observer/acim_pos_calc.h>
 
+//=================================================================================================
+// Explicit-coefficient initialization
+
 void ctl_init_im_pos_calc(ctl_im_pos_calc_t* calc, const ctl_im_pos_calc_init_t* init)
 {
-    calc->sf_lpf_kr = float2ctrl(init->sf_lpf_kr);
-    calc->sf_slip_const = float2ctrl(init->sf_slip_const);
-    calc->sf_mech_to_elec = float2ctrl(init->sf_mech_to_elec);
-    calc->sf_w_to_angle = float2ctrl(init->sf_w_to_angle);
+    calc->sf_lpf_kr = param2ctrl(init->sf_lpf_kr);
+    calc->sf_slip_const = param2ctrl(init->sf_slip_const);
+    calc->sf_mech_to_elec = param2ctrl(init->sf_mech_to_elec);
+    calc->sf_w_to_angle = param2ctrl(init->sf_w_to_angle);
 
     // Robust minimum threshold limit to prevent division by zero
     parameter_gt lim = (init->i_md_min_limit_pu > 1e-4f) ? init->i_md_min_limit_pu : 0.01f;
-    calc->i_md_min_limit = float2ctrl(lim);
+    calc->i_md_min_limit = real2ctrl(lim);
 
     ctl_clear_im_pos_calc(calc);
     ctl_disable_im_pos_calc(calc);
 }
 
+//=================================================================================================
+// Motor/PU consultant auto-tuning
+
 void ctl_init_im_pos_calc_consultant(ctl_im_pos_calc_t* calc, const ctl_consultant_im_t* motor,
                                      const ctl_consultant_pu_im_t* pu, parameter_gt fs)
 {
     ctl_im_pos_calc_init_t bare_init;
-    parameter_gt Ts = 1.0f / fs;
+    parameter_gt fs_safe = (fs > 1e-6f) ? fs : 10000.0f;
+    parameter_gt Ts = 1.0f / fs_safe;
 
     // ========================================================================
     // Physical Parameter PU Derivations
@@ -43,8 +47,8 @@ void ctl_init_im_pos_calc_consultant(ctl_im_pos_calc_t* calc, const ctl_consulta
     parameter_gt tau_r = motor->tau_r; // Lr / Rr from the IM Consultant
 
     // 1. Magnetizing Current Filter Constant
-    // LPF equation: T_s / tau_r
-    bare_init.sf_lpf_kr = Ts / tau_r;
+    // Exact zero-order-hold discretization of 1 / (tau_r*s + 1).
+    bare_init.sf_lpf_kr = 1.0f - param_exp(-Ts / tau_r);
 
     // 2. Slip Equation Constant
     // Physical: w_slip = i_sq / (tau_r * i_md)

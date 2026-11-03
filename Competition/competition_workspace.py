@@ -27,6 +27,14 @@ SIMULINK_MODEL_CANDIDATES = (
     "MCS_STD_PMSM_MODEL.slx",
     "MCS_STD_PMSM_MODEL_2022b.slx",
 )
+# Every candidate, round and iteration of a project simulates against one Simulink model kept in
+# <project>/common/simulink. A shared MATLAB session then keeps that single model loaded for the whole
+# competition instead of closing one candidate's copy and loading the next (the copies share a model
+# name). The model directory also holds what the model reads or writes beside itself: load.csv (read by
+# its PreLoadFcn), scope_sources.json, the model-owned network.json SIL contract and the SIL MEX.
+# Set "shared_simulink_model": false in the project JSON to keep a model per candidate.
+COMMON_SIMULINK_DIR_NAME = "simulink"
+COMMON_SIMULINK_SIDECARS = ("scope_sources.json",)
 
 if str(MOTORAI_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTORAI_ROOT))
@@ -98,7 +106,113 @@ def preferred_simulink_model_path(simulate_dir: Path) -> Path:
     return simulate_dir / SIMULINK_MODEL_CANDIDATES[0]
 
 
+def common_simulink_dir(project_root: Path) -> Path:
+    return project_root.expanduser().resolve() / "common" / COMMON_SIMULINK_DIR_NAME
+
+
+def existing_common_simulink_model(project_root: Path) -> Path | None:
+    directory = common_simulink_dir(project_root)
+    for file_name in SIMULINK_MODEL_CANDIDATES:
+        if (directory / file_name).is_file():
+            return directory / file_name
+    return None
+
+
+def shared_simulink_model_enabled(project: dict[str, Any] | None) -> bool:
+    return not isinstance(project, dict) or project.get("shared_simulink_model", True) is not False
+
+
+def ensure_common_simulink_model(
+    project_root: Path,
+    source_simulate: Path,
+    *,
+    network_seed: Path | None = None,
+) -> Path:
+    """Create <project>/common/simulink once from a simulate folder and return its model path."""
+    from Optimize.agent_silhelper.sil_session import network_options  # noqa: E402
+
+    project_root = project_root.expanduser().resolve()
+    existing = existing_common_simulink_model(project_root)
+    directory = common_simulink_dir(project_root)
+    if existing is None:
+        source_model = preferred_simulink_model_path(source_simulate)
+        if not source_model.is_file():
+            raise FileNotFoundError(f"Simulink model to share does not exist: {source_model}")
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = directory / (source_model.name + ".tmp")
+        shutil.copy2(source_model, temporary)
+        os.replace(temporary, directory / source_model.name)
+        existing = directory / source_model.name
+    for name in COMMON_SIMULINK_SIDECARS:
+        if not (directory / name).exists():
+            copy_optional_file(source_simulate / name, directory / name)
+    if not (directory / "load.csv").exists():
+        project_load = project_root / "common" / "load.csv"
+        copy_optional_file(project_load if project_load.is_file() else source_simulate / "load.csv",
+                           directory / "load.csv")
+    network = directory / "network.json"
+    if not network.exists():
+        # Connection settings only; the model writes its own identity when it is first prepared.
+        seed: dict[str, Any] = {}
+        if network_seed is not None and network_seed.is_file():
+            try:
+                seed = load_json_object(network_seed)
+            except (OSError, ValueError):
+                seed = {}
+        try:
+            options = network_options(seed)
+        except ValueError:
+            options = network_options()
+        write_json(network, options)
+    return existing
+
+
+def _parent_project(candidate: dict[str, Any]) -> tuple[Path | None, dict[str, Any]]:
+    raw = candidate.get("parent_project_json")
+    if not raw:
+        return None, {}
+    path = Path(str(raw)).expanduser().resolve()
+    try:
+        return path, load_json_object(path)
+    except (OSError, ValueError):
+        return path, {}
+
+
+def ensure_common_simulink_model_for_candidate(candidate: dict[str, Any]) -> Path | None:
+    """Give an existing workspace its project-level model the first time it is configured again."""
+    project_json, project = _parent_project(candidate)
+    if project_json is None or not shared_simulink_model_enabled(project):
+        return None
+    project_root = project_json.parent
+    existing = existing_common_simulink_model(project_root)
+    candidate_root = Path(str(candidate.get("candidate_root") or "")).expanduser()
+    candidate_simulate = candidate_root.resolve() / "project" / "simulate" if candidate.get("candidate_root") else None
+    if existing is not None:
+        return ensure_common_simulink_model(project_root, candidate_simulate or common_simulink_dir(project_root))
+    sources = []
+    if project.get("template_project_path"):
+        sources.append(Path(str(project["template_project_path"])).expanduser().resolve() / "project" / "simulate")
+    if candidate_simulate is not None:
+        sources.append(candidate_simulate)
+    for source in sources:
+        if preferred_simulink_model_path(source).is_file():
+            seed = candidate_simulate / "network.json" if candidate_simulate is not None else None
+            return ensure_common_simulink_model(project_root, source, network_seed=seed)
+    return None
+
+
 def normalize_candidate_simulink_model_path(candidate: dict[str, Any]) -> bool:
+    project_json, project = _parent_project(candidate)
+    if project_json is not None and shared_simulink_model_enabled(project):
+        common_model = existing_common_simulink_model(project_json.parent)
+        if common_model is not None:
+            current_raw = candidate.get("simulink_model_path")
+            current = Path(str(current_raw)).expanduser().resolve() if current_raw else None
+            if current == common_model:
+                return False
+            candidate["simulink_model_path"] = str(common_model)
+            return True
+
     workspace = candidate.get("workspace") if isinstance(candidate.get("workspace"), dict) else {}
     simulate_raw = workspace.get("simulate")
     if simulate_raw:
@@ -705,6 +819,7 @@ def build_candidate_json(
     paths: CandidatePaths,
     index: int,
     shared_context_files: list[str] | None = None,
+    simulink_model_path: Path | None = None,
 ) -> dict[str, Any]:
     candidate = dict(base_project)
     candidate["schema_version"] = candidate.get("schema_version", 1)
@@ -716,7 +831,7 @@ def build_candidate_json(
 
     candidate["src_folder_path"] = str(paths.src.resolve())
     candidate["sln_path"] = str((paths.simulate / "GMP_Motor_Control_simulink.sln").resolve())
-    candidate["simulink_model_path"] = str(preferred_simulink_model_path(paths.simulate))
+    candidate["simulink_model_path"] = str(simulink_model_path or preferred_simulink_model_path(paths.simulate))
     candidate["simulation_backend"] = select_candidate_simulation_backend(
         base_project,
         paths.candidate_id,
@@ -854,6 +969,9 @@ def init_candidates(
     configured_gmp = base_project.get('gmp_path')
     write_common_requirement_snapshot(project_json, base_project)
     shared_context_files = copy_shared_context_json_files(project_root, project_json, template_root)
+    common_model = (ensure_common_simulink_model(project_root, source_simulate,
+                                                 network_seed=source_simulate / "network.json")
+                    if shared_simulink_model_enabled(base_project) else None)
     controller_method = detect_controller_method(_project_requirement_text(base_project))
     candidate_profiles = write_candidate_profiles(
         project_root,
@@ -892,6 +1010,7 @@ def init_candidates(
             paths,
             index,
             shared_context_files=shared_context_files,
+            simulink_model_path=common_model,
         )
         candidate["design_profile"] = candidate_profiles[index - 1]
         write_json(paths.candidate_json, candidate)
@@ -915,6 +1034,7 @@ def init_candidates(
         "project_json": str(project_json),
         "project_root": str(project_root.resolve()),
         "common_dir": str((project_root / "common").resolve()),
+        "common_simulink_model": str(common_model) if common_model is not None else None,
         "shared_context_files": shared_context_files,
         "candidate_count": candidate_count,
         "candidates": candidates,
@@ -948,6 +1068,7 @@ def build_candidate_agent_project(candidate_json: Path) -> dict[str, Any]:
     src_dir = Path(candidate["src_folder_path"]).expanduser().resolve()
     parameter_header = Path(candidate["iteration_parameter_header_path"]).expanduser().resolve()
     sim_model = Path(candidate["simulink_model_path"]).expanduser().resolve()
+    sln_dir = Path(candidate["sln_path"]).expanduser().resolve().parent
     simulation_backend = resolve_candidate_simulation_backend(candidate_json, candidate)
 
     template_path = AGENT_OPTIMIZE_EXAMPLE_DIR / "agent_project.json"
@@ -1006,7 +1127,10 @@ def build_candidate_agent_project(candidate_json: Path) -> dict[str, Any]:
             "parameter_header": str(parameter_header),
             "optimization_history": "optimization_history.jsonl",
             "sim_model_path": str(sim_model),
-            "gmp_root": resolve_gmp_root(candidate, str(sim_model.parent)),
+            # The controller reads network.json from its working directory (start_exe.bat: SLN_DIR).
+            # With a shared model the model-owned contract is copied there before each start.
+            "controller_network_json": str(sln_dir / "network.json"),
+            "gmp_root": resolve_gmp_root(candidate, str(sln_dir)),
             "scope_map": "simulation/scope_channel_map.json",
             "build_agent_log": "build/build.log",
             "run_exe_log": "build/run_exe.log",
@@ -1025,6 +1149,7 @@ def build_candidate_agent_project(candidate_json: Path) -> dict[str, Any]:
 def write_candidate_run_local_quick_bat(candidate_json: Path, bat_path: Path) -> None:
     candidate = load_json_object(candidate_json)
     sim_model = Path(candidate["simulink_model_path"]).expanduser().resolve()
+    sln_dir = Path(candidate["sln_path"]).expanduser().resolve().parent
     run_local_job = (AGENT_SILHELPER_DIR / "run_local_job.py").resolve()
     raw_output = "simulation\\raw.json"
     processed_output = "simulation\\processed.json"
@@ -1033,7 +1158,7 @@ setlocal EnableExtensions
 
 set "SCRIPT_DIR=%~dp0"
 set "MODEL_PATH={sim_model}"
-set "GMP_ROOT={resolve_gmp_root(candidate, str(sim_model.parent))}"
+set "GMP_ROOT={resolve_gmp_root(candidate, str(sln_dir))}"
 set "EXPECTED_ID=%~3"
 if not "%~2"=="" set "GMP_ROOT=%~2"
 
@@ -1045,7 +1170,7 @@ set "SCOPE_MAP=%SCRIPT_DIR%simulation\\scope_channel_map.json"
 if not exist "%SCRIPT_DIR%simulation" mkdir "%SCRIPT_DIR%simulation"
 if not exist "%SCOPE_MAP%" echo {{}}>"%SCOPE_MAP%"
 
-python "{run_local_job}" --batch --model-path "%MODEL_PATH%" --gmp-root "%GMP_ROOT%" --expected-connection-id "%EXPECTED_ID%" --scope-map "%SCOPE_MAP%" --raw-output "%SCRIPT_DIR%{raw_output}" --processed-output "%SCRIPT_DIR%{processed_output}"
+python "{run_local_job}" --model-path "%MODEL_PATH%" --gmp-root "%GMP_ROOT%" --expected-connection-id "%EXPECTED_ID%" --scope-map "%SCOPE_MAP%" --raw-output "%SCRIPT_DIR%{raw_output}" --processed-output "%SCRIPT_DIR%{processed_output}"
 exit /b %ERRORLEVEL%
 """
     bat_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1423,6 +1548,7 @@ def _sync_target_velocity_to_ctl_main(candidate: dict[str, Any], ctl_main_path: 
 def configure_candidate_optimize(candidate_json: Path) -> dict[str, Any]:
     candidate_json = candidate_json.expanduser().resolve()
     candidate = sync_candidate_common_fields(candidate_json)
+    ensure_common_simulink_model_for_candidate(candidate)
     normalize_candidate_simulink_model_path(candidate)
     candidate["simulation_backend"] = resolve_candidate_simulation_backend(candidate_json, candidate)
     write_json(candidate_json, candidate)

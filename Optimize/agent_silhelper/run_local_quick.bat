@@ -32,5 +32,5 @@ if not exist "%MODEL_PATH%" (
     exit /b 20
 )
 
-python "%SCRIPT_DIR%run_local_job.py" --batch --model-path "%MODEL_PATH%" %GMP_ARGS% --expected-connection-id "%EXPECTED_ID%" --scope-map "%SCRIPT_DIR%..\log\simulation\scope_channel_map.json"
+python "%SCRIPT_DIR%run_local_job.py" --model-path "%MODEL_PATH%" %GMP_ARGS% --expected-connection-id "%EXPECTED_ID%" --scope-map "%SCRIPT_DIR%..\log\simulation\scope_channel_map.json"
 exit /b %ERRORLEVEL%

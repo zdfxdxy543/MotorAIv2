@@ -1,9 +1,22 @@
 """Stop only a process tree launched by this UI, without blocking Qt."""
 import subprocess
 import json
+import sys
 import urllib.request
 from pathlib import Path
 from PyQt5.QtCore import QThread
+
+
+def release_shared_matlab_runs():
+    """End simulations a killed local SIL job left running in a shared MATLAB session."""
+    try:
+        helper = Path(__file__).resolve().parents[3] / 'Optimize' / 'agent_silhelper'
+        if str(helper) not in sys.path:
+            sys.path.insert(0, str(helper))
+        from sil_session import release_orphaned_shared_runs
+        return release_orphaned_shared_runs()
+    except Exception:
+        return []
 
 
 class StopProcessWorker(QThread):
@@ -25,6 +38,7 @@ class StopProcessWorker(QThread):
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 if result.returncode:
                     self.error = (result.stderr or result.stdout).decode(errors='replace')
+                release_shared_matlab_runs()
             if self.remote_marker_root is not None:
                 # Snapshot after killing the local callers: a job marker may
                 # have been created between the click and taskkill completion.

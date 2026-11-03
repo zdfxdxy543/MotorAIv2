@@ -11,6 +11,7 @@ if str(MOTORAI_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTORAI_ROOT))
 
 from motorai_config import load_settings, normalize_optimize_config
+from Optimize.agent_optimize.agent_core.process_runner import start_bat_async
 
 
 def load_json_object(path):
@@ -210,19 +211,21 @@ def run_agent_optimization(project_json_path, resume=False):
 
     print(f"\n开始执行调优脚本...")
 
-    try:
-        command_shell = os.environ.get('COMSPEC', 'cmd.exe')
-        resume_arg = ' --resume' if resume else ''
-        cmd_command = f'"{command_shell}" /d /s /c ""{run_tuning_bat}" "{project_json_path}"{resume_arg}"'
-        env = os.environ.copy()
-        env['MOTORAI_AGENT_PYTHON'] = sys.executable
-        # Keep the launcher alive and every descendant owned by the UI.
-        subprocess.run(cmd_command, check=True, cwd=os.path.dirname(run_tuning_bat),
-                       env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        print('run_tuning_agent.bat 已完成')
-    except subprocess.CalledProcessError as e:
-        print(f"启动 run_tuning_agent.bat 失败: {e}")
+    env = os.environ.copy()
+    env['MOTORAI_AGENT_PYTHON'] = sys.executable
+    args = [str(Path(project_json_path).resolve())]
+    if resume:
+        args.append('--resume')
+    process, message = start_bat_async(Path(run_tuning_bat), args, env=env)
+    print(message)
+    if process is None:
         return 1
+    # Keep the launcher alive and every descendant owned by the UI.
+    returncode = process.wait()
+    if returncode:
+        print(f"run_tuning_agent.bat 失败（返回码 {returncode}）")
+        return 1
+    print('run_tuning_agent.bat 已完成')
     
     print("\n所有操作完成！")
     return 0

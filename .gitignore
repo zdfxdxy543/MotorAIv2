@@ -43,7 +43,9 @@ Thumbs.db
 /Generate/Example/**/slprj/
 /Generate/Example/**/.vs/
 /Generate/Example/**/*.slxc
-
+# SIL 工程的 GMP 源码副本：编译前由 gmp_src_mgr/gmp_generate_src.bat 从 gmp_pro 重新同步
+/Generate/Example/**/simulate/gmp_src_mgr/gmp_src/
+/Generate/Example/mcs_pmsm_nt/project/simulate/Motor_Co.2890a777/x64/Debug
 # Project specific
 *.bak
 *.slx.autosave

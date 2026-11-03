@@ -29,6 +29,7 @@ from Competition.competition_workspace import (  # noqa: E402
     candidate_optimize_paths,
     configure_candidate_optimize,
     discover_candidate_dirs,
+    existing_common_simulink_model,
     generate_candidates,
     init_candidates,
     load_json_object,
@@ -115,6 +116,22 @@ def build_optimize_command(candidate_dir: Path, *, resume: bool = False) -> tupl
     return command, env_overlay, outputs
 
 
+def ui_lines_for_agent_output(candidate_id: str, line: str) -> list[str]:
+    """Translate one Optimize-agent stdout line into the lines the MotorAI UI reads.
+
+    [stage] -> [progress] (status + debug panel); [error]/[warning] from agent_core/reporting.py ->
+    [progress] with a warning sign; [detail] -> [detail] (debug panel only).
+    """
+    if line.startswith("[stage] "):
+        return [f"[progress] {candidate_id}：{line[8:].rstrip()}"]
+    if line.startswith(("[error] ", "[warning] ")):
+        label = "错误" if line.startswith("[error] ") else "警告"
+        return [f"[progress] {candidate_id}：⚠ {label}：{line.split('] ', 1)[1].rstrip()}"]
+    if line.startswith("[detail] "):
+        return [f"[detail] {candidate_id}：{line[9:].rstrip()}"]
+    return []
+
+
 def _sync_target_velocity_for_candidate(candidate_dir: Path) -> None:
     """Read candidate.json target_value, rewrite ctl_main.c target-velocity literal.
 
@@ -196,8 +213,8 @@ def run_optimize_for_candidate(candidate_dir: Path, *, dry_run: bool, resume: bo
             for line in process.stdout:
                 stdout_file.write(line)
                 stdout_file.flush()
-                if line.startswith("[stage] "):
-                    print(f"[progress] {candidate_id_value}：{line[8:].rstrip()}", flush=True)
+                for ui_line in ui_lines_for_agent_output(candidate_id_value, line):
+                    print(ui_line, flush=True)
             returncode = process.wait()
     print(f"[progress] {candidate_id_value}：调优结束，返回码 {returncode}。", flush=True)
     if returncode != 0:
@@ -206,6 +223,11 @@ def run_optimize_for_candidate(candidate_dir: Path, *, dry_run: bool, resume: bo
         error_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-3000:].strip()
         if error_tail:
             print(error_tail, file=sys.stderr, flush=True)
+        # Also show it in the UI: the agent's own exception never reaches stdout.
+        print(f"[progress] {candidate_id_value}：⚠ 错误：调优进程异常退出（返回码 {returncode}）。", flush=True)
+        for tail_line in [line for line in error_tail.splitlines() if line.strip()][-15:]:
+            print(f"[detail] {candidate_id_value}：{tail_line.rstrip()[:300]}", flush=True)
+        print(f"[detail] {candidate_id_value}：日志：{stderr_path}", flush=True)
 
     # ── Step 2: 优化证据 ───────────────────────────────────────────────
     # optimize 子进程结束后，从产物中提取指标、参数变化、收敛情况。
@@ -405,6 +427,27 @@ def build_winner_summary(
     }
 
 
+def close_common_simulink_model(project_root: Path) -> None:
+    """All rounds are done: close the project-wide model kept open in the shared MATLAB session."""
+    model = existing_common_simulink_model(project_root)
+    if model is None:
+        return
+    try:
+        from Optimize.agent_silhelper.sil_session import close_shared_model  # noqa: E402
+        status = close_shared_model(model)
+    except Exception as exc:  # MATLAB may be gone; nothing else depends on this
+        status = f"failed: {exc}"
+    messages = {
+        "closed": "全部轮次已完成，已关闭公共 Simulink 模型。",
+        "unsaved_changes": "全部轮次已完成；公共 Simulink 模型有未保存的修改，保持打开。",
+        "busy": "全部轮次已完成；公共 Simulink 模型仍在仿真，未关闭。",
+    }
+    if status in messages:
+        print(f"[progress] {messages[status]}", flush=True)
+    elif status not in ("no_shared_session", "not_loaded"):
+        print(f"[detail] 关闭公共 Simulink 模型：{status}", flush=True)
+
+
 def run_competition(
     project_json: Path,
     *,
@@ -498,6 +541,13 @@ def run_competition(
                             src_sim = sim_dir / sim_name
                             if src_sim.exists():
                                 shutil.copy2(src_sim, backup_sim / sim_name)
+                        # 每次评价的 processed.json 副本（history 中 processed_snapshot 按相对路径引用）
+                        iterations_dir = sim_dir / "iterations"
+                        if iterations_dir.is_dir():
+                            backup_iterations = backup_sim / "iterations"
+                            if backup_iterations.exists():
+                                shutil.rmtree(backup_iterations)
+                            shutil.copytree(iterations_dir, backup_iterations)
 
         # ── 清理跨轮污染文件 ──────────────────────────────────────
         # 备份完成后删除 optimization_history.jsonl 和
@@ -511,6 +561,7 @@ def run_competition(
                              "tuning_result.json"):
                     doomed = log_opt / name
                     doomed.unlink(missing_ok=True)
+                shutil.rmtree(log_opt / "simulation" / "iterations", ignore_errors=True)
         # ───────────────────────────────────────────────────────────
 
         # 用本轮 profiles 覆盖 common
@@ -710,6 +761,9 @@ def run_competition(
 
     output_name = "competition_dry_run_result.json" if dry_run else "competition_run_result.json"
     write_json(project_json.parent / output_name, result)
+    finished = winner_summary["requirement_satisfied"] or round_number >= max_rounds
+    if not dry_run and not skip_optimize and optimize_all_ok and finished:
+        close_common_simulink_model(project_root)
     # Save this round before CLI continuation. The UI owns its round transitions.
     if not single_round and next_round_profiles_path:
         return run_competition(

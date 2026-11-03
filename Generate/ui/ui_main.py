@@ -746,6 +746,22 @@ class MainWindow(QMainWindow):
         lines = (getattr(process, '_motorai_progress_buffer', b'') + data).split(b'\n')
         process._motorai_progress_buffer = lines.pop()
         for line in lines:
+            if line.startswith(b'[detail] '):
+                # Error details (agent_core/reporting.py): debug panel only, the status line keeps the summary.
+                task_project = getattr(process, '_motorai_project', None)
+                current_project = self.get_current_project_json_path()
+                if task_project and (not current_project
+                                     or Path(task_project).resolve() != Path(current_project).resolve()):
+                    continue
+                right_panel = self.right_panel()
+                if right_panel is None:
+                    continue
+                try:
+                    right_panel.main_program_panel._append_debug(
+                        '    ' + line[9:].decode('utf-8', errors='replace').rstrip())
+                except RuntimeError:
+                    return
+                continue
             if line.startswith(b'[progress] '):
                 message = line[11:].decode('utf-8', errors='replace').strip()
                 import re

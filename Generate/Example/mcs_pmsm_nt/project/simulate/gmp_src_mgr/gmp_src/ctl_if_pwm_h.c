@@ -1,4 +1,4 @@
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // Single Phase Modulation
@@ -12,6 +12,8 @@ void ctl_init_single_phase_H_modulation(single_phase_H_modulation_t* bridge, pwm
     // The deadband value is typically applied symmetrically, so we store half of it.
     bridge->pwm_deadband = pwm_deadband / 2;
     bridge->current_deadband = current_deadband;
+
+    bridge->flag_enable_dbcomp = 0;
 
     ctl_clear_single_phase_H_modulation(bridge);
 }

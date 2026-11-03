@@ -10,7 +10,8 @@ MOTORAI_ROOT = Path(__file__).resolve().parents[1]
 if str(MOTORAI_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTORAI_ROOT))
 
-from Competition.competition_workspace import discover_candidate_dirs, load_json_object, write_json
+from Competition.competition_workspace import (common_simulink_dir, discover_candidate_dirs,
+                                               load_json_object, write_json)
 from Optimize.agent_silhelper.sil_session import network_options
 
 
@@ -186,19 +187,17 @@ def save_candidate_network_config(
         worker_url=worker_url, remote_model_path=remote_model_path, network_config=network_config,
     )
     network_path = candidate_dir / "project" / "simulate" / "network.json"
-    previous = _load_json_if_exists(network_path)
-    # Keep the model-owned identity only while all connection settings stay unchanged.
-    try:
-        unchanged = bool(previous) and network_options(previous) == network_config
-    except ValueError:
-        unchanged = False
-    if unchanged:
-        published = {**previous, **network_config}
-        published.pop("command_recv_port", None)
-        published.pop("command_trans_port", None)
-    else:
-        published = network_config
-    write_json(network_path, published)
+    _publish_network_options(network_path, network_config)
+    if backend["mode"] == "local" and _uses_common_model(project_json, candidate_data):
+        # One shared model serves every local candidate, so local connection settings are project-wide:
+        # the model reads them from its own network.json and each controller gets that contract copied.
+        _publish_network_options(common_simulink_dir(project_json.parent) / "network.json", network_config)
+        for other_id, other_dir in candidate_dirs.items():
+            other_data = _load_json_if_exists(_candidate_json_path(other_dir))
+            other_backend = other_data.get("simulation_backend") if isinstance(other_data, dict) else None
+            mode_of_other = str((other_backend or {}).get("mode") or "local").lower()
+            if other_id != candidate_id and mode_of_other == "local":
+                _publish_network_options(other_dir / "project" / "simulate" / "network.json", network_config)
 
     candidate_data["network_config"] = network_config
     candidate_data["simulation_backend"] = backend
@@ -216,6 +215,29 @@ def save_candidate_network_config(
         "simulation_backend": backend,
         "network_config": network_config,
     }
+
+
+def _publish_network_options(network_path: Path, network_config: dict[str, Any]) -> None:
+    previous = _load_json_if_exists(network_path)
+    # Keep the model-owned identity only while all connection settings stay unchanged.
+    try:
+        unchanged = bool(previous) and network_options(previous) == network_config
+    except ValueError:
+        unchanged = False
+    if unchanged:
+        published = {**previous, **network_config}
+        published.pop("command_recv_port", None)
+        published.pop("command_trans_port", None)
+    else:
+        published = network_config
+    write_json(network_path, published)
+
+
+def _uses_common_model(project_json: Path, candidate_data: dict[str, Any]) -> bool:
+    raw = candidate_data.get("simulink_model_path")
+    if not raw:
+        return False
+    return Path(str(raw)).expanduser().resolve().parent == common_simulink_dir(project_json.parent)
 
 
 def _update_project_backend(project_json: Path, candidate_id: str, backend: dict[str, Any]) -> None:

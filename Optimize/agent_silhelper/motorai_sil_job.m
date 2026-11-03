@@ -21,6 +21,9 @@ try
     cd(modelDirectory);
     addpath(modelDirectory);
     [~, model] = fileparts(modelFile);
+    % In a shared MATLAB session the project-wide model stays loaded between jobs (every candidate,
+    % round and iteration uses it); only another file with the same model name is closed.
+    resident = false;
     if bdIsLoaded(model)
         loadedFile = get_param(model, 'FileName');
         if ~strcmp(get_param(model, 'SimulationStatus'), 'stopped')
@@ -31,9 +34,17 @@ try
                 error('MotorAI:UnsavedModel', 'Save or close the other loaded model named %s first.', model);
             end
             close_system(model, 0);
+        else
+            resident = true;
         end
     end
-    load_system(modelFile);
+    if resident
+        % A fresh load runs PreLoadFcn (it reads load.csv beside the model into the base workspace);
+        % run it again so a kept-open model sees the current files and data.
+        refreshPreLoad(model);
+    else
+        load_system(modelFile);
+    end
     cores = find_system(model, 'LookUnderMasks', 'all', 'FollowLinks', 'on', ...
         'BlockType', 'S-Function', 'FunctionName', 'GMP_SIL_Core');
     if numel(cores) ~= 1
@@ -58,19 +69,39 @@ try
         close_system(model, 0);
         upgrade_gmp_sil_core_transport_mask(modelFile);
         load_system(modelFile);
+        resident = false;
     end
     ensureMex(root, modelDirectory, release);
     network = request.network;
-    set_param(core, 'MaskTransport', upper(char(network.transport)), ...
+    % Only changed settings are written, so an unchanged kept-open model stays clean: no save and no
+    % extra compile per job.
+    desired = {'MaskTransport', upper(char(network.transport)), ...
         'MaskHostAddr', ['''', char(network.target_address), ''''], ...
         'MaskMsgTxPort', num2str(network.receive_port), ...
-        'MaskMsgRxPort', num2str(network.transmit_port));
+        'MaskMsgRxPort', num2str(network.transmit_port)};
+    changes = {};
+    for index = 1:2:numel(desired)
+        if ~strcmp(get_param(core, desired{index}), desired{index + 1})
+            changes = [changes, desired(index:index + 1)]; %#ok<AGROW>
+        end
+    end
+    if ~isempty(changes), set_param(core, changes{:}); end
     names = cellstr(string(request.scope_vars));
     configureScopeLogging(model, names);
-    % Save before computing the path-bound identity. Compilation does not open a SIL session.
-    save_system(model, modelFile);
-    set_param(model, 'SimulationCommand', 'update');
-    contract = jsondecode(fileread(fullfile(modelDirectory, 'network.json')));
+    changed = strcmp(get_param(model, 'Dirty'), 'on');
+    if changed
+        % Save before computing the path-bound identity. Compilation does not open a SIL session.
+        save_system(model, modelFile);
+    end
+    networkFile = fullfile(modelDirectory, 'network.json');
+    contract = readContract(networkFile);
+    if changed || ~resident || ~hasIdentity(contract)
+        set_param(model, 'SimulationCommand', 'update');
+        contract = readContract(networkFile);
+    end
+    if ~hasIdentity(contract)
+        error('MotorAI:SILContract', 'The model did not write a SIL contract with a connection_id: %s', networkFile);
+    end
     if contract.simulink_to_controller_bytes ~= 264 || contract.controller_to_simulink_bytes ~= 200
         error('MotorAI:SILABI', 'Model packing does not match MotorAI dp_sil buffers (264/200 bytes).');
     end
@@ -145,19 +176,45 @@ for index = 1:numel(names)
     selected{index} = get_param(scopes{matches}, 'ScopeConfiguration');
     % Legacy export can drop disabled Scopes' logging names. The model's sidecar
     % identifies the measurement block without touching any signal connections.
-    selected{index}.DataLoggingVariableName = names{index};
+    % (Properties are only written when they differ, so a configured model stays clean.)
+    if ~strcmp(selected{index}.DataLoggingVariableName, names{index})
+        selected{index}.DataLoggingVariableName = names{index};
+    end
 end
 reference = find(cellfun(@(cfg) cfg.DataLogging, selected), 1);
 for index = 1:numel(selected)
     cfg = selected{index};
     if ~cfg.DataLogging && ~isempty(reference)
-        cfg.DataLoggingSaveFormat = selected{reference}.DataLoggingSaveFormat;
-        cfg.DataLoggingDecimateData = selected{reference}.DataLoggingDecimateData;
-        cfg.DataLoggingDecimation = selected{reference}.DataLoggingDecimation;
+        source = selected{reference};
+        for property = {'DataLoggingSaveFormat', 'DataLoggingDecimateData', 'DataLoggingDecimation'}
+            if ~isequal(cfg.(property{1}), source.(property{1}))
+                cfg.(property{1}) = source.(property{1});
+            end
+        end
     end
-    cfg.DataLogging = true;
-    cfg.DataLoggingLimitDataPoints = false;
+    if ~cfg.DataLogging, cfg.DataLogging = true; end
+    if cfg.DataLoggingLimitDataPoints, cfg.DataLoggingLimitDataPoints = false; end
 end
+end
+
+function refreshPreLoad(model)
+callback = get_param(model, 'PreLoadFcn');
+if isempty(strtrim(callback)), return; end
+% Model callbacks run in the base workspace with the model as the current system (bdroot).
+set_param(0, 'CurrentSystem', model);
+evalin('base', callback);
+end
+
+function contract = readContract(networkFile)
+contract = struct();
+if isfile(networkFile)
+    contract = jsondecode(fileread(networkFile));
+end
+end
+
+function ok = hasIdentity(contract)
+ok = isstruct(contract) && isfield(contract, 'connection_id') && ...
+    numel(char(contract.connection_id)) == 32 && isfield(contract, 'simulink_to_controller_bytes');
 end
 
 function ensureMex(root, modelDirectory, release)
@@ -166,7 +223,9 @@ artifact = fullfile(outputDirectory, ['GMP_SIL_Core.', mexext]);
 sourceDirectory = fullfile(root, 'tools', 'gmp_sil', 'sil_helper');
 inputs = [dir(fullfile(sourceDirectory, '*.hpp')); dir(fullfile(sourceDirectory, 'GMP_SIL_Core.cpp'))];
 built = dir(artifact);
+rebuilt = false;
 if isempty(built) || any([inputs.datenum] > built.datenum)
+    rebuilt = true;
     switch computer('arch')
         case 'win64', triplet = 'x64-windows';
         case 'glnxa64', triplet = 'x64-linux';
@@ -203,7 +262,10 @@ if isempty(built) || any([inputs.datenum] > built.datenum)
             'OutputDirectory', outputDirectory);
     end
 end
-clear GMP_SIL_Core;
+% Unload the MEX only when it was rebuilt or another copy is loaded, so a kept-open model keeps it.
+if rebuilt || ~strcmpi(which('GMP_SIL_Core'), artifact)
+    clear GMP_SIL_Core;
+end
 addpath(outputDirectory, '-begin');
 end
 

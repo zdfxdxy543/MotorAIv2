@@ -409,6 +409,20 @@ def check_f280049c_consistency(project_root: Path) -> list[Finding]:
                                         f'{keys.get("$name", var)} 以 VREFHI 为基准、增益 1，与内部基准组合时 '
                                         'SysConfig 会报错（需外部基准或 DAC 增益 2）'))
 
+    # --- udc scaling vs the bus over/under-voltage limits in src/ctl_main.c
+    peripheral = xplt / 'xplt.peripheral.c'
+    if peripheral.is_file():
+        text = _strip_comments(peripheral.read_text(encoding='utf-8', errors='replace'))
+        match = re.search(r'CTRL_DC_VOLTAGE_SENSITIVITY\s*,\s*([^)]+?)\s*\)', text)
+        udc_base = match.group(1).strip() if match else None
+        if udc_base and udc_base not in ('CTRL_VOLTAGE_BASE', 'CTRL_DCBUS_VOLTAGE_PU_BASE') \
+                and 'CTRL_DCBUS_VOLTAGE_PU_BASE' not in macros:
+            findings.append(Finding(
+                'error', '母线电压基值',
+                f'xplt.peripheral.c 按 {udc_base} 换算 udc，但 ctrl_settings.h 没有定义 CTRL_DCBUS_VOLTAGE_PU_BASE：'
+                f'ctl_main.c 会按 CTRL_VOLTAGE_BASE 计算过/欠压阈值，阈值与实际母线电压对不上。'
+                f'请加 #define CTRL_DCBUS_VOLTAGE_PU_BASE ({udc_base})，并让 xplt.peripheral.c 引用它。'))
+
     # --- encoder counter range
     enc_fs = eval_macro('CTRL_POS_ENC_FS', macros)
     qep_name, qep_var = _instance_for_base(cfg, macros, 'EQEP_Encoder_BASE')

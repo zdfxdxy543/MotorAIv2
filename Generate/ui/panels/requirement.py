@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 import core.paths  # ensures repository roots are on sys.path
+from core.metric_scope import append_metric_analysis_log, filter_metric_items, item_combo
 from styles.theme import (
     RADIUS_CARD,
     current_theme,
@@ -906,16 +907,25 @@ class RequirementPanel(QWidget):
 
         return overrides
 
+    def _log_metric_analysis(self, project_json, record):
+        try:
+            path = append_metric_analysis_log(project_json, record)
+            self._append_debug(f'评价指标分析记录已写入 {path}')
+        except Exception as exc:
+            self._append_debug(f'评价指标分析记录写入失败：{exc}')
+
     def _generate_metrics(self):
         project_json = self._project_json_path()
         if not project_json:
             return
+        analysis = {'user_input': self._last_user_input or '', 'replies': []}
         try:
             with open(project_json, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             objective_text = data.get('objective_text', '')
             objective = data.get('objective', '')
             available_signals = data.get('available_signals', [])
+            analysis['objective'] = objective
 
             if not objective_text.strip() and not objective.strip():
                 data['metrics'] = []
@@ -975,6 +985,7 @@ class RequirementPanel(QWidget):
             max_retries = 2
             for attempt in range(max_retries + 1):
                 result = call_ui_chat_model(objective, system_prompt, temperature=0.2)
+                analysis['replies'].append((result or '').strip())
                 self._append_debug(f'大模型返回（评价指标分析）：{result.strip()}')
 
                 if not result or not result.strip():
@@ -1010,6 +1021,22 @@ class RequirementPanel(QWidget):
                         {"combo": "speed_steady_state_error", "constraints": []},
                     ]
                     break
+
+            # ── 只保留需求中提到的物理量 ──
+            # 模型有时把同一组要求套到 speed/torque/iq/id 全部物理量上；未提到的物理量只能拿到
+            # PHYSICAL_QUANTITIES 的默认目标（3 A、0.2 N·m）和按转速定的阈值，与工况无关，会拉低总分。
+            scope = filter_metric_items(parsed, self._last_user_input or '', objective)
+            analysis['mentioned'] = scope['mentioned']
+            analysis['dropped'] = [item_combo(item) for item in scope['dropped']]
+            analysis['note'] = scope['note']
+            if analysis['dropped']:
+                self._append_debug(
+                    f'评价指标范围：需求中提到的物理量 {sorted(scope["mentioned"])}，'
+                    f'去掉未提到的指标 {analysis["dropped"]}'
+                )
+            if scope['note']:
+                self._append_debug(f'评价指标范围：{scope["note"]}')
+            parsed = scope['items']
 
             # ── 预处理：聚合信号级目标值覆盖 ──
             signal_target_overrides = self._collect_signal_targets(
@@ -1080,7 +1107,11 @@ class RequirementPanel(QWidget):
             data['metrics'] = metrics
             with open(project_json, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            analysis['kept'] = [m['result_name'] for m in metrics]
+            self._log_metric_analysis(project_json, analysis)
         except Exception as exc:
+            analysis['error'] = str(exc)
+            self._log_metric_analysis(project_json, analysis)
             self._append_error('评价指标生成失败。', str(exc))
 
     def _generate_targets_from_metrics(self):

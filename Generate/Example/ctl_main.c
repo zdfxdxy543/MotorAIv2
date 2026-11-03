@@ -5,6 +5,10 @@
 #include <xplt.peripheral.h>
 #include <core/pm/function_scheduler/function_scheduler.h>
 
+#if defined SPECIFY_PC_ENVIRONMENT
+#include <stdio.h> // SIL console messages (gmp_base_print, fflush)
+#endif // SPECIFY_PC_ENVIRONMENT
+
 //=================================================================================================
 // global controller variables
 
@@ -162,6 +166,14 @@ void ctl_init()
 #if defined SPECIFY_PC_ENVIRONMENT
     cia402_sm.flag_enable_control_word = 0;
     cia402_sm.current_cmd = CIA402_CMD_ENABLE_OPERATION;
+    // No contactor / pre-charge to wait for in simulation: enable right after the ADC calibration, as the
+    // earlier (ungated) template effectively did. The evaluator measures response times from t = 0, so the
+    // 4 x 100 ms hardware delays would otherwise add 0.3 s to every SIL settling time.
+    cia402_sm.minimum_transit_delay[0] = 1;
+    cia402_sm.minimum_transit_delay[1] = 1;
+    cia402_sm.minimum_transit_delay[2] = 1;
+    cia402_sm.minimum_transit_delay[3] = 1;
+    gmp_base_print("[MotorAI] SIL state reporting on\r\n");
 #endif // SPECIFY_PC_ENVIRONMENT
 
     //
@@ -171,6 +183,31 @@ void ctl_init()
     ctl_attach_mtr_protect_port(&protection, &mtr_ctrl.udc, (ctl_vector2_t*)&mtr_ctrl.idq0, &mtr_ctrl.idq_ref, NULL,
                                 NULL);
     ctl_set_mtr_protect_mask(&protection, MTR_PROT_DEVIATION);
+
+    // Bus over/under-voltage limits. GMP's defaults (1.2 / 0.5 p.u.) assume udc = 1.0 p.u. at the nominal
+    // bus, but the udc channel is scaled by the platform (xplt): 1.0 p.u. = CTRL_DCBUS_VOLTAGE_PU_BASE volts,
+    // which is CTRL_VOLTAGE_BASE (= Vdc/sqrt(3)) in GMP's convention, i.e. 1.73 p.u. at the nominal bus, a
+    // permanent "over-voltage". Set the limits in volts: 1.2 / 0.5 x the nominal bus, kept inside the board
+    // limits when the board header gives them.
+#ifdef CTRL_DCBUS_VOLTAGE
+    {
+#ifndef CTRL_DCBUS_VOLTAGE_PU_BASE
+#define CTRL_DCBUS_VOLTAGE_PU_BASE (CTRL_VOLTAGE_BASE)
+#endif // CTRL_DCBUS_VOLTAGE_PU_BASE
+        parameter_gt bus_ov_v = 1.2f * CTRL_DCBUS_VOLTAGE;
+        parameter_gt bus_uv_v = 0.5f * CTRL_DCBUS_VOLTAGE;
+#ifdef MY_BOARD_VBUS_MAX_V
+        if (bus_ov_v > MY_BOARD_VBUS_MAX_V)
+            bus_ov_v = MY_BOARD_VBUS_MAX_V;
+#endif // MY_BOARD_VBUS_MAX_V
+#ifdef MY_BOARD_VBUS_MIN_V
+        if (bus_uv_v < MY_BOARD_VBUS_MIN_V)
+            bus_uv_v = MY_BOARD_VBUS_MIN_V;
+#endif // MY_BOARD_VBUS_MIN_V
+        ctl_set_mtr_protect_ov(&protection, real2ctrl(bus_ov_v / CTRL_DCBUS_VOLTAGE_PU_BASE));
+        ctl_set_mtr_protect_uv(&protection, real2ctrl(bus_uv_v / CTRL_DCBUS_VOLTAGE_PU_BASE));
+    }
+#endif // CTRL_DCBUS_VOLTAGE
 
     //
     // init ADC Calibrator
@@ -186,9 +223,46 @@ void ctl_init()
 //=================================================================================================
 // CTL endless loop routine
 
+#if defined SPECIFY_PC_ENVIRONMENT
+// SIL only: report CiA402 state changes on the controller console (run_exe.log). MotorAI's automation
+// forwards faults to the UI; without this a protection trip just leaves the motor standing still.
+static void ctl_report_state_changes(void)
+{
+    static int last_state = -1;
+    int state = (int)cia402_sm.current_state;
+    unsigned long t_ms = (unsigned long)gmp_base_get_ctrl_tick();
+    uint32_t code = protection.error_code.all;
+
+    if (state == last_state)
+        return;
+    last_state = state;
+
+    if (state == CIA402_SM_OPERATION_ENABLED)
+    {
+        gmp_base_print("[MotorAI] t=%lu ms: output enabled (CiA402 OPERATION_ENABLED)\r\n", t_ms);
+    }
+    else if (state == CIA402_SM_FAULT)
+    {
+        gmp_base_print("[MotorAI] t=%lu ms: CiA402 fault, protection error_code=0x%02lx%s%s%s%s%s%s%s\r\n", t_ms,
+                       (unsigned long)code, (code & MTR_PROT_OVER_VOLT) ? " over_voltage" : "",
+                       (code & MTR_PROT_UNDER_VOLT) ? " under_voltage" : "",
+                       (code & MTR_PROT_OVER_CURR) ? " over_current" : "",
+                       (code & MTR_PROT_DEVIATION) ? " deviation" : "",
+                       (code & MTR_PROT_MTR_OVER_TEMP) ? " motor_over_temp" : "",
+                       (code & MTR_PROT_INV_OVER_TEMP) ? " inverter_over_temp" : "",
+                       code ? "" : " (no protection bit: a CiA402 callback failed, e.g. ADC calibration timeout)");
+    }
+    fflush(stdout);
+}
+#endif // SPECIFY_PC_ENVIRONMENT
+
 void ctl_mainloop(void)
 {
     cia402_dispatch(&cia402_sm);
+
+#if defined SPECIFY_PC_ENVIRONMENT
+    ctl_report_state_changes();
+#endif // SPECIFY_PC_ENVIRONMENT
 
     return;
 }

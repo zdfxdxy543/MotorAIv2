@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -20,11 +21,17 @@ from .tools import (
     register_optimization_tools,
 )
 from .tools.optimization import OptimizationTools, validate_tuning_policy_coverage
-from .parameters.parameter_header_editor import ParameterHeaderError, read_tunable_parameters
+from .evaluation.result_writer import write_json_result, write_text_summary
+from .parameters.parameter_header_editor import (
+    ParameterHeaderError,
+    patch_tunable_parameters,
+    read_tunable_parameters,
+)
 from .parameters.parameter_history import (
     ParameterHistoryError,
     append_optimization_history,
     build_history_record,
+    extract_overall_score,
     read_optimization_history,
 )
 
@@ -612,7 +619,11 @@ def _append_final_history_record(
         agent_reason="最终迭代评估；parameters_before 为实际仿真参数，parameters_after 为当前保留参数。",
         simulation_success=True,
         parameter_updates={},
-        extra={"is_final": True},
+        extra={
+            "is_final": True,
+            "parameters_evaluated": dict(snapshot['parameters']),
+            "processed_snapshot": snapshot.get('processed_snapshot'),
+        },
     )
 
     try:
@@ -625,6 +636,94 @@ def _append_final_history_record(
         append_optimization_history(history_path, record)
     except (ParameterHistoryError, OSError):
         pass  # 写入失败不阻塞主流程
+
+
+def _same_number(a: Any, b: Any) -> bool:
+    try:
+        x, y = float(a), float(b)
+    except (TypeError, ValueError):
+        return a == b
+    return abs(x - y) <= 1e-6 * max(1.0, abs(x), abs(y))
+
+
+def _restore_best_evaluation(ctx: ProjectContext, header_path: Path | None) -> Dict[str, Any] | None:
+    """Report this run's best evaluation when the last simulation scored lower.
+
+    run_one_tuning_iteration rolls the header back to the best parameters when a trial degrades
+    the score, but evaluation_result.json, evaluation_summary.txt and simulation/processed.json
+    still describe the rejected last trial. final_evaluation, round feedback, the winner and the
+    UI would then show that trial's score and waveform next to the best parameters. Nothing is
+    simulated again: the best history record's evaluation_result is written back, and its
+    processed.json copy (simulation/iterations) is put back when one was kept.
+    """
+    history_path = OptimizationTools(ctx)._optimization_history_path()
+    try:
+        records = read_optimization_history(history_path, limit=0)
+    except (ParameterHistoryError, OSError):
+        return None
+
+    best: Dict[str, Any] | None = None
+    best_score: float | None = None
+    for record in records:
+        score = extract_overall_score(record.get('evaluation_result'))
+        if score is not None and (best_score is None or score > best_score):
+            best, best_score = record, score
+    current_score = extract_overall_score(_load_latest_evaluation_result(ctx))
+    if best is None or (current_score is not None and best_score <= current_score):
+        return None
+
+    info: Dict[str, Any] = {
+        "source": "best_iteration",
+        "iteration": best.get("iteration"),
+        "overall_score": best_score,
+        "last_overall_score": current_score,
+        "waveform_restored": False,
+    }
+
+    # The header should already hold these parameters (rollback); make sure score and parameters match.
+    evaluated = best.get("parameters_evaluated")
+    if not isinstance(evaluated, dict):
+        evaluated = best.get("parameters_before") if isinstance(best.get("parameters_before"), dict) else {}
+    if header_path is not None and evaluated:
+        try:
+            current_params = read_tunable_parameters(header_path)
+            mismatched = {
+                name: value for name, value in evaluated.items()
+                if name in current_params and not _same_number(current_params[name], value)
+            }
+            if mismatched:
+                patch_tunable_parameters(header_path, mismatched, backup=True, dry_run=False, allowed_names=None)
+                info["header_repatched"] = sorted(mismatched)
+        except (ParameterHeaderError, OSError, TypeError, ValueError) as exc:
+            info["header_check_error"] = f"{type(exc).__name__}: {exc}"
+
+    evaluation = best["evaluation_result"]
+    write_json_result(evaluation, _automation_path(ctx, "evaluation_result", "../log/evaluation_result.json"))
+    try:
+        write_text_summary(evaluation, _automation_path(ctx, "evaluation_summary", "../log/evaluation_summary.txt"))
+    except Exception as exc:  # summary is for people only
+        info["summary_error"] = f"{type(exc).__name__}: {exc}"
+
+    snapshot = best.get("processed_snapshot")
+    if isinstance(snapshot, str) and snapshot:
+        source = Path(snapshot)
+        if not source.is_absolute():
+            source = history_path.parent / source
+        if source.is_file():
+            target = _automation_path(ctx, "simulation_result", "../log/simulation/processed.json")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            info["waveform_restored"] = True
+            info["processed_snapshot"] = snapshot
+
+    last_text = "N/A" if current_score is None else f"{current_score:.2f}"
+    waveform_text = "与波形" if info["waveform_restored"] else "（未找到该次波形副本，波形仍为最后一次仿真）"
+    print(
+        f"[stage] 最后一次仿真 {last_text} 分低于本次调参最佳 {best_score:.2f} 分"
+        f"（第 {best.get('iteration')} 次），最终结果采用最佳那次的评价{waveform_text}，参数为该组。",
+        flush=True,
+    )
+    return info
 
 
 def run_headless_job(
@@ -853,6 +952,10 @@ def run_headless_job(
                 result["status"] = "stopped_by_success"
                 result["stop_reason"] = "stop_conditions_met"
                 _append_final_history_record(ctx, job_file, job, header_path)
+                restored = _restore_best_evaluation(ctx, header_path)
+                if restored:
+                    result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
+                    result["final_evaluation_source"] = restored
                 write_result_json(result_file, result)
                 print(f"[headless] stop conditions met after iteration {iteration}")
                 return 0
@@ -869,6 +972,12 @@ def run_headless_job(
         # 确保 evaluation_result.json 的分数和 history 最后一条一致。
         _append_final_history_record(ctx, job_file, job, header_path)
         # ───────────────────────────────────────────────────────────────
+
+        # 最后一次比本次最佳差时（参数已回退到最佳），最终评价与波形改用最佳那次
+        restored = _restore_best_evaluation(ctx, header_path)
+        if restored:
+            result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
+            result["final_evaluation_source"] = restored
 
         write_result_json(result_file, result)
         print(f"[headless] completed {max_iterations} iteration(s). result={result_file}")

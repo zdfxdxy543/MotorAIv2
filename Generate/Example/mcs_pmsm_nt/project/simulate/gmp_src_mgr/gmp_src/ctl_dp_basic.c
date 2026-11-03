@@ -12,80 +12,7 @@
  * Boost, and protection modules.
  */
 
-#include <gmp_core.h>
-
-//////////////////////////////////////////////////////////////////////////
-// Buck Control
-//////////////////////////////////////////////////////////////////////////
-#include <ctl/component/digital_power/dcdc/buck.h>
-
-void ctl_init_buck_ctrl(buck_ctrl_t* buck, parameter_gt v_kp, parameter_gt v_Ti, parameter_gt v_Td, parameter_gt i_kp,
-                        parameter_gt i_Ti, parameter_gt i_Td, parameter_gt uin_min, parameter_gt uin_max,
-                        parameter_gt fc, parameter_gt fs)
-{
-    // Ensure controller is disabled on startup
-    ctl_disable_buck_ctrl(buck);
-
-    // Initialize low-pass filters for all sensor inputs
-    ctl_init_lp_filter(&buck->lpf_il, fs, fc);
-    ctl_init_lp_filter(&buck->lpf_ui, fs, fc);
-    ctl_init_lp_filter(&buck->lpf_uo, fs, fc);
-
-    // Initialize saturation block for input voltage to prevent division by zero
-    ctl_init_saturation(&buck->modulation_saturation, uin_min, uin_max);
-
-    // Initialize PID controllers
-    ctl_init_pid_Tmode(&buck->current_pid, i_kp, i_Ti, i_Td, fs);
-    ctl_init_pid_Tmode(&buck->voltage_pid, v_kp, v_Ti, v_Td, fs);
-
-    // Clear all internal states
-    ctl_clear_buck_ctrl(buck);
-}
-
-void ctl_attach_buck_ctrl_input(buck_ctrl_t* buck, adc_ift* uo, adc_ift* il, adc_ift* uin)
-{
-    buck->adc_il = il;
-    buck->adc_ui = uin;
-    buck->adc_uo = uo;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// Boost Control
-//////////////////////////////////////////////////////////////////////////
-#include <ctl/component/digital_power/dcdc/boost.h>
-
-void ctl_init_boost_ctrl(boost_ctrl_t* boost, parameter_gt v_kp, parameter_gt v_Ti, parameter_gt v_Td,
-                         parameter_gt i_kp, parameter_gt i_Ti, parameter_gt i_Td, parameter_gt vo_min,
-                         parameter_gt vo_max, parameter_gt fc, parameter_gt fs)
-{
-    // Ensure controller is disabled on startup
-    ctl_disable_boost_ctrl(boost);
-
-    // Initialize PID controllers with correct parameters
-    ctl_init_pid_Tmode(&boost->current_pid, i_kp, i_Ti, i_Td, fs);
-    ctl_init_pid_Tmode(&boost->voltage_pid, v_kp, v_Ti, v_Td, fs);
-
-    // Initialize low-pass filters for all sensor inputs
-    ctl_init_lp_filter(&boost->lpf_il, fs, fc);
-    ctl_init_lp_filter(&boost->lpf_ui, fs, fc);
-    ctl_init_lp_filter(&boost->lpf_uo, fs, fc);
-
-    // Initialize saturation block for output voltage command
-    ctl_init_saturation(&boost->modulation_saturation, vo_min, vo_max);
-
-    // Clear all internal states
-    ctl_clear_boost_ctrl(boost);
-
-    // clear open state
-    boost->flag_enable_system = 0;
-}
-
-void ctl_attach_boost_ctrl_input(boost_ctrl_t* boost, adc_ift* uc_port, adc_ift* il_port, adc_ift* uin_port)
-{
-    boost->adc_uo = uc_port;
-    boost->adc_il = il_port;
-    boost->adc_ui = uin_port;
-}
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // Protection Strategy
@@ -103,9 +30,9 @@ void ctl_init_vip_protection(std_vip_protection_t* obj, parameter_gt power_f_cut
                              parameter_gt i_base, parameter_gt p_max, parameter_gt fs)
 {
     // Set protection thresholds in per-unit values
-    obj->voltage_max = float2ctrl(v_max / v_base);
-    obj->current_max = float2ctrl(i_max / i_base);
-    obj->power_max = float2ctrl(p_max / v_base / i_base);
+    obj->voltage_max = real2ctrl(v_max / v_base);
+    obj->current_max = real2ctrl(i_max / i_base);
+    obj->power_max = real2ctrl(p_max / v_base / i_base);
 
     // Initialize low-pass filters for measurements
     ctl_init_lp_filter(&obj->power_filter, fs, power_f_cut);
@@ -186,13 +113,13 @@ static void _ctl_init_biquad_differentiator(ctl_biquad_filter_t* obj, parameter_
 
 void ctl_init_vir_imp(vir_imp_t* imp, const parameter_gt R_vir, const parameter_gt L_vir, parameter_gt fs)
 {
-    gmp_base_assert(imp);
+    gmp_ctl_assert(imp);
 
     // 1. Resistive Gain
     imp->gain_R = R_vir;
 
     // 2. Inductive Differentiator
-    if (fabsf(L_vir) > 1e-12f) // If L is non-zero
+    if (param_abs(L_vir) > CTL_PARAM_CONST_EPSILON) // Apply the shared parameter-domain zero threshold.
     {
         _ctl_init_biquad_differentiator(&imp->diff_filter, fs, L_vir, fs / 10);
     }

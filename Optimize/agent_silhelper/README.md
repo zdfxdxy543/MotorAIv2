@@ -84,6 +84,49 @@ Main fields in output JSON:
 - raw_scopes (original decoded scope object)
 - scope_mapping_errors
 
+## Shared MATLAB session vs. separate MATLAB process
+
+`MOTORAI_SIL_MATLAB` (or `automation.sil_matlab_mode` in agent_project.json) selects which MATLAB runs the
+prepare and run jobs:
+
+- `auto` (default): use a shared MATLAB session when one is reachable (step 1, `matlab.engine.shareEngine`,
+  and MATLAB Engine for Python importable in MotorAI's Python), otherwise MotorAI's own MATLAB (`server`).
+- `shared`: require a shared session.
+- `server`: MotorAI starts one MATLAB (`motorai_sil_server.m`, queue folder `%TEMP%\motorai_sil_server`)
+  the first time a job needs it and sends every later prepare/run job to it, so MATLAB, Simulink and the
+  model stay loaded. No MATLAB Engine for Python is needed, so this also works when MotorAI runs on a Python
+  the engine does not support (MATLAB R2025b's engine supports Python 3.9-3.12). After the last round
+  MotorAI closes the model and this MATLAB; closing it earlier only makes the next job start a new one.
+- `batch`: a separate `matlab -batch` per job (cold start and model load every time, MATLAB exits after
+  the job). `--batch` on run_local_job.py forces this for one job.
+
+A shared session cannot be stopped by killing the caller's process tree. Each shared run therefore writes a
+marker to `%TEMP%\motorai_shared_sil`; when its owner has been killed (task Stop, simulation timeout) the
+next job, the UI Stop button and the automation layer send one short UDP datagram to the model's SIL port,
+which makes GMP_SIL_Core fail the exchange so the simulation ends at once instead of waiting for GMP's
+2000 s established-link timeout.
+
+## One Simulink model per competition project
+
+A new competition project copies the template model once to `<project>/common/simulink/` together with what
+the model uses beside itself (`load.csv`, read by its PreLoadFcn; `scope_sources.json`; the model-owned
+`network.json` SIL contract; the SIL MEX it builds). Every candidate, round and iteration simulates against
+this model: `candidate.json` `simulink_model_path`, `agent_project.json` `automation.sim_model_path` and the
+`MODEL_PATH` in each candidate's `run_local_quick.bat` point to it. Existing projects move to it the next time
+they are configured (each run or resume). `"shared_simulink_model": false` in the project JSON keeps a model
+per candidate.
+
+- In a shared MATLAB session the model stays loaded between jobs. A job only writes changed mask/Scope
+  settings, saves and compiles only when something changed, and re-runs the model's PreLoadFcn so an
+  edited `load.csv` is used. After the last round (stop condition met or `max_rounds` reached) the runner
+  closes the model (`motorai_sil_close.m`); a model with unsaved edits is left open.
+- Each controller reads `network.json` from its own working directory (the candidate's simulate folder), so
+  the model's contract is copied there (`automation.controller_network_json`) before the controller starts.
+  Local connection settings are therefore project-wide.
+- Only one controller-and-simulation pair can use the model and its ports at a time. The closed loop holds
+  `<model dir>/.motorai_sil.lock` from preparation until the controller has exited, so candidates optimised
+  in parallel take turns for the simulation step (the OS releases the lock if a process is killed).
+
 ## Notes
 
 - If a scope variable is `timeseries`, `Dataset`, or `struct`, script attempts automatic conversion.

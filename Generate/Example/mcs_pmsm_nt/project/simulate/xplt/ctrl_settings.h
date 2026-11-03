@@ -97,6 +97,10 @@
 // Voltage sensor sensitivity, maximum 120V, V/V
 #define CTRL_DC_VOLTAGE_SENSITIVITY (MY_BOARD_DCBUS_VOLTAGE_SENSE_GAIN)
 
+// DC bus voltage that the udc channel reads as 1.0 p.u. (used by xplt.peripheral and by the bus
+// over/under-voltage limits in ctl_main.c). GMP's convention is CTRL_VOLTAGE_BASE.
+#define CTRL_DCBUS_VOLTAGE_PU_BASE (CTRL_VOLTAGE_BASE)
+
 // Voltage sensor bias, V
 #define CTRL_DC_VOLTAGE_BIAS (MY_BOARD_DCBUS_VOLTAGE_SENSE_BIAS_V)
 

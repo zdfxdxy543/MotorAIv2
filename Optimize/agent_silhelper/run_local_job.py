@@ -126,7 +126,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-connection-id", default=None)
     parser.add_argument("--timeout-sec", type=int, default=1800)
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument('--batch', action='store_true', help='Use an owned MATLAB process for stoppable jobs')
+    parser.add_argument('--batch', action='store_true',
+                        help='Always start a separate MATLAB process (stoppable by killing it); by default a '
+                             'shared MATLAB session is used when one is open, see MOTORAI_SIL_MATLAB')
     parser.add_argument("--prepare-output", type=Path)
     return parser.parse_args()
 
@@ -167,6 +169,7 @@ def main() -> int:
     for output in (args.raw_output, args.processed_output):
         Path(output).unlink(missing_ok=True)
     runner = LocalSimulinkRunner(matlab_session_name=args.session_name, force_batch=args.batch)
+    print(f"MATLAB session: {runner.session_name}", flush=True)
 
     result = runner.run_model(
         model_path=args.model_path,

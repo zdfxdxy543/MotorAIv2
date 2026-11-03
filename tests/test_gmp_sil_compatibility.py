@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover -s tests -p test_gmp_sil_compatibility.py"""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -70,6 +71,33 @@ class SILCompatibilityTests(unittest.TestCase):
                 launch.assert_not_called()
             with patch.object(tool, 'build_solution', return_value='Error: build failed'):
                 self.assertTrue(tool.run_closed_loop_once().startswith('Error:'))
+
+    def test_unchanged_model_skips_matlab_prepare(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model = root / 'model.slx'
+            model.write_bytes(b'model')
+            cfg = {'automation': {'sim_model_path': str(model), 'gmp_root': str(root)}}
+            tool = AutomationTools(ProjectContext(root, root / 'agent.json', root, cfg))
+            target = 'Optimize.agent_optimize.agent_core.tools.automation.run_matlab_job'
+            engine = 'Optimize.agent_optimize.agent_core.tools.automation.connect_shared_engine'
+            with patch(target, return_value={'network_config': contract()}) as job, \
+                 patch(engine, return_value=(None, 'batch')):
+                self.assertTrue(tool.prepare_simulation().startswith('OK'))
+                self.assertEqual(job.call_count, 1)
+                # unchanged model and contract: no second MATLAB launch
+                self.assertTrue(tool.prepare_simulation().startswith('OK'))
+                self.assertEqual(job.call_count, 1)
+                self.assertEqual(tool.prepared_contract['connection_id'], 'a' * 32)
+                # a saved/edited model prepares again
+                stat = model.stat()
+                os.utime(model, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                self.assertTrue(tool.prepare_simulation().startswith('OK'))
+                self.assertEqual(job.call_count, 2)
+                # a contract without connection_id (network options changed) prepares again
+                (root / 'network.json').write_text(json.dumps(network_options()), encoding='utf-8')
+                self.assertTrue(tool.prepare_simulation().startswith('OK'))
+                self.assertEqual(job.call_count, 3)
 
     def test_standalone_worker_helpers_match(self):
         for name in ['sil_session.py', 'local_sil_runner.py', 'run_local_job.py', 'motorai_sil_job.m']:

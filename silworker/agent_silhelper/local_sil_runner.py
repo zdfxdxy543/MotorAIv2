@@ -3,38 +3,24 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    import matlab.engine
+    from .sil_session import connect_shared_engine, run_matlab_job
 except ImportError:
-    matlab = None
-
-try:
-    from .sil_session import run_matlab_job
-except ImportError:
-    from sil_session import run_matlab_job
+    from sil_session import connect_shared_engine, run_matlab_job
 
 class LocalSimulinkRunner:
     """Run a local Simulink model and collect diagnostics plus scope signals."""
 
     def __init__(self, matlab_session_name: Optional[str] = None, *, force_batch: bool = False):
+        """Use a shared MATLAB session when one is open, else MotorAI's long-running MATLAB.
+
+        See sil_session.SIL_MATLAB_MODE_ENV. force_batch always starts a separate MATLAB process, which a
+        caller can stop by killing it.
+        """
         self.eng = None
         self.session_name = "batch"
         if force_batch:
             return
-        sessions = matlab.engine.find_matlab() if matlab is not None else []
-        if not sessions and not matlab_session_name:
-            return
-
-        if matlab_session_name:
-            if matlab_session_name not in sessions:
-                raise RuntimeError(
-                    f"Requested MATLAB session '{matlab_session_name}' not found. Available: {sessions}"
-                )
-            target_session = matlab_session_name
-        else:
-            target_session = sessions[0]
-
-        self.session_name = target_session
-        self.eng = matlab.engine.connect_matlab(target_session)
+        self.eng, self.session_name = connect_shared_engine(matlab_session_name)
 
     def run_model(
         self,
@@ -53,6 +39,7 @@ class LocalSimulinkRunner:
             expected_connection_id=expected_connection_id, timeout_sec=timeout_sec,
             engine=self.eng,
             open_model_ui=open_model_ui,
+            matlab_process=None if self.eng is not None else self.session_name,
         )
         raw_scopes = result.get("raw_scopes", {})
         for payload in raw_scopes.values():

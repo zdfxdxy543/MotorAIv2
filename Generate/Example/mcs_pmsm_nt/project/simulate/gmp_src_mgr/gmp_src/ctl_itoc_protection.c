@@ -1,4 +1,4 @@
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // ITOC protection
@@ -8,14 +8,14 @@ void ctl_init_trip_protector(ctl_trip_protector_t* prot, const ctrl_gt* source, 
                              parameter_gt delay_ltd_ms, parameter_gt level_std, parameter_gt delay_std_ms,
                              parameter_gt level_inst, parameter_gt fs)
 {
-    gmp_base_assert(fs > 0.0f); // 防呆保护
+    gmp_ctl_assert(fs > 0.0f); // 防呆保护
 
     prot->source = source;
 
     // Set trip levels
-    prot->level_ltd = float2ctrl(level_ltd);
-    prot->level_std = float2ctrl(level_std);
-    prot->level_inst = float2ctrl(level_inst);
+    prot->level_ltd = real2ctrl(level_ltd);
+    prot->level_std = real2ctrl(level_std);
+    prot->level_inst = real2ctrl(level_inst);
 
     // Convert delay times from milliseconds to sample counts
     prot->delay_ltd_samples = (uint32_t)(delay_ltd_ms * fs / 1000.0f);

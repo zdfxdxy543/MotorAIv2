@@ -9,7 +9,7 @@
  *
  */
 
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // ADC channel
@@ -56,6 +56,23 @@ void ctl_init_tri_adc_channel(tri_adc_channel_t* adc, ctrl_gt gain, ctrl_gt bias
 
     adc->resolution = resolution;
     adc->iqn = iqn;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// DAC channel
+
+#include <ctl/component/interface/dac_channel.h>
+
+void ctl_init_dac_channel(dac_channel_t* dac, ctrl_gt gain, ctrl_gt bias, fast_gt resolution, fast_gt iqn)
+{
+    gmp_ctl_assert(dac != NULL);
+
+    dac->raw = CTL_CTRL_CONST_ZERO;
+    dac->resolution = resolution;
+    dac->iqn = iqn;
+    dac->gain = gain;
+    dac->bias = bias;
+    dac->value = 0;
 }
 
 void ctl_init_adc_calibrator(adc_bias_calibrator_t* obj, parameter_gt fc, parameter_gt Q, parameter_gt fs)
@@ -137,6 +154,63 @@ void ctl_init_pwm_tri_channel(pwm_tri_channel_t* pwm_obj, pwm_gt phase, pwm_gt f
 
     pwm_obj->full_scale = full_scale;
     pwm_obj->phase = phase;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Advanced Single PWM Channel Realization
+
+#include <ctl/component/interface/adv_pwm_channel.h>
+
+void ctl_init_adv_pwm_channel(adv_pwm_channel_t* pwm_obj, pwm_gt nominal_period_base)
+{
+    gmp_ctl_assert(pwm_obj != NULL);
+    gmp_ctl_assert(nominal_period_base > 0);
+
+    /* 1. Reset input per-unit interfaces workspace to absolute safe zero states */
+    pwm_obj->raw.period = CTL_CTRL_CONST_ZERO;
+    pwm_obj->raw.phase = CTL_CTRL_CONST_ZERO;
+    pwm_obj->raw.duty = CTL_CTRL_CONST_ZERO;
+    pwm_obj->raw.deadband = CTL_CTRL_CONST_ZERO;
+
+    /* 2. Load global static hardware timebase baseline */
+    pwm_obj->period_base = nominal_period_base;
+
+    /* 3. Pre-load default output hardware registers image with safety constraints */
+    pwm_obj->period = nominal_period_base; /* Cold-start with full scale nominal period ticks */
+    pwm_obj->phase = 0;                    /* Zero default startup shift ticks */
+    pwm_obj->duty = 0;                     /* Zero default startup active output width */
+    pwm_obj->deadband = 0;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Advanced Dual PWM Channel Realization
+
+void ctl_init_adv_pwm_dual_channel(adv_pwm_dual_channel_t* pwm_obj, pwm_gt nominal_period_base)
+{
+    fast_gt i;
+    gmp_ctl_assert(pwm_obj != NULL);
+    gmp_ctl_assert(nominal_period_base > 0);
+
+    /* 1. Reset shared period timebase reference input */
+    pwm_obj->raw.period = CTL_CTRL_CONST_ZERO;
+    pwm_obj->raw.deadband = CTL_CTRL_CONST_ZERO;
+
+    /* 2. Concurrent vectorized interface array space initialization */
+    for (i = 0; i < 2; ++i)
+    {
+        pwm_obj->raw.phase[i] = CTL_CTRL_CONST_ZERO;
+        pwm_obj->raw.duty[i] = CTL_CTRL_CONST_ZERO;
+
+        pwm_obj->phase[i] = 0;
+        pwm_obj->duty[i] = 0;
+    }
+
+    /* 3. Load global static hardware timebase baseline */
+    pwm_obj->period_base = nominal_period_base;
+
+    /* 4. Pre-load default output shared hardware period capacity ticks */
+    pwm_obj->period = nominal_period_base;
+    pwm_obj->deadband = 0;
 }
 
 //////////////////////////////////////////////////////////////////////////

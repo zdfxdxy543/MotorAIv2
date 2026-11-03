@@ -313,6 +313,11 @@ class LoadCurvePanel(QWidget):
             for candidate_sim_dir in self._candidate_simulate_folders():
                 candidate_sim_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(out_path, candidate_sim_dir / 'load.csv')
+            # The project-wide Simulink model reads load.csv beside itself (PreLoadFcn; the SIL job
+            # re-runs it before every simulation of the kept-open model).
+            common_model_dir = out_dir / 'simulink'
+            if common_model_dir.is_dir():
+                shutil.copy2(out_path, common_model_dir / 'load.csv')
             _show_message(self, QMessageBox.Information, '完成', f'已保存：{out_path}')
             if callable(self.save_callback):
                 self.save_callback()

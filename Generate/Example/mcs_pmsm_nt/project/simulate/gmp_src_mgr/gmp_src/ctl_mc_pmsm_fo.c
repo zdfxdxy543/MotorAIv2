@@ -9,7 +9,7 @@
  * @copyright Copyright GMP(c) 2024
  */
 
-#include <gmp_core.h>
+#include <ctl/math_block/gmp_math.h>
 
 //////////////////////////////////////////////////////////////////////////
 // pmsm smo
@@ -30,30 +30,31 @@ void ctl_init_pmsm_fo(ctl_pmsm_fo_t* fo, const ctl_pmsm_fo_init_t* init)
     parameter_gt k2 = (init->Rs * Ts) / init->Ld;
     parameter_gt k3 = (init->Ld - init->Lq) / init->Ld;
 
-    fo->k1 = float2ctrl(k1);
-    fo->k2 = float2ctrl(k2);
-    fo->k3 = float2ctrl(k3);
+    fo->k1 = real2ctrl(k1);
+    fo->k2 = real2ctrl(k2);
+    fo->k3 = real2ctrl(k3);
 
-    fo->sf_w_to_rad_tick = float2ctrl(init->W_base * Ts);
+    fo->sf_w_to_rad_tick = param2ctrl(init->W_base * Ts);
 
     // 2. Sub-module Initialization (PID for BEMF & ATO for Tracking)
     parameter_gt e_limit = (init->e_max_limit_pu > 1e-4f) ? init->e_max_limit_pu : 1.5f;
 
     // Initialize the two PID controllers acting as Extended State Observers (ESO)
-    ctl_init_pid(&fo->pi_emf[0], float2ctrl(init->kp_fo_pu), float2ctrl(init->ki_fo_pu), float2ctrl(0.0f), fs_safe);
-    ctl_set_pid_limit(&fo->pi_emf[0], float2ctrl(e_limit), float2ctrl(-e_limit));
-    ctl_set_pid_int_limit(&fo->pi_emf[0], float2ctrl(e_limit), float2ctrl(-e_limit));
+    ctl_init_pid(&fo->pi_emf[0], init->kp_fo_pu, init->ki_fo_pu, CTL_PARAM_CONST_ZERO, fs_safe);
+    ctl_set_pid_limit(&fo->pi_emf[0], real2ctrl(e_limit), real2ctrl(-e_limit));
+    ctl_set_pid_int_limit(&fo->pi_emf[0], real2ctrl(e_limit), real2ctrl(-e_limit));
 
-    ctl_init_pid(&fo->pi_emf[1], float2ctrl(init->kp_fo_pu), float2ctrl(init->ki_fo_pu), float2ctrl(0.0f), fs_safe);
-    ctl_set_pid_limit(&fo->pi_emf[1], float2ctrl(e_limit), float2ctrl(-e_limit));
-    ctl_set_pid_int_limit(&fo->pi_emf[1], float2ctrl(e_limit), float2ctrl(-e_limit));
+    ctl_init_pid(&fo->pi_emf[1], init->kp_fo_pu, init->ki_fo_pu, CTL_PARAM_CONST_ZERO, fs_safe);
+    ctl_set_pid_limit(&fo->pi_emf[1], real2ctrl(e_limit), real2ctrl(-e_limit));
+    ctl_set_pid_int_limit(&fo->pi_emf[1], real2ctrl(e_limit), real2ctrl(-e_limit));
 
-    // Initialize ATO. Gains should be scheduled externally if normalized error isn't used.
+    // The step function normalizes the phase detector, so the requested ATO
+    // bandwidth is independent of back-EMF magnitude.
     ctl_init_ato_pll(&fo->ato_pll, init->ato_bw_hz, 1.0f, init->W_base, fs_safe, 1.5f, -1.5f);
 
     // 3. Protection Mechanisms Setup
     parameter_gt err_lim = (init->current_err_limit_pu > 1e-3f) ? init->current_err_limit_pu : 0.3f;
-    fo->current_err_limit = float2ctrl(err_lim);
+    fo->current_err_limit = real2ctrl(err_lim);
 
     fo->diverge_limit = (uint32_t)(init->fault_time_ms * fs_safe / 1000.0f);
     if (fo->diverge_limit < 1)
@@ -105,8 +106,8 @@ void ctl_init_pmsm_fo_consultant(ctl_pmsm_fo_t* fo, const ctl_consultant_pmsm_t*
     parameter_gt scale_p = pu->I_base / pu->V_base;
     bare_init.kp_fo_pu = kp_phy * scale_p;
 
-    // Ki_pu maps current_err_pu to voltage_pu * dt: Ki_pu = Ki_phy * (I_base / V_base) * Ts
-    bare_init.ki_fo_pu = ki_phy * scale_p * (1.0f / fs);
+    // ctl_init_pid() performs the one required Ki/fs discretization.
+    bare_init.ki_fo_pu = ki_phy * scale_p;
 
     // Default robust margins and limits
     bare_init.e_max_limit_pu = 1.5f;

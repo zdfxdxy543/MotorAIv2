@@ -165,6 +165,15 @@ class GeneratedControlCodeTests(unittest.TestCase):
         self.assertIn('mtr_ctrl_init.v_bus = CTRL_DCBUS_VOLTAGE;', source)
         self.assertIn('mtr_ctrl_init.v_phase_limit = CTRL_VOLTAGE_BASE / 1.41421356f;', source)
 
+    def test_bus_voltage_limits_follow_platform_scaling(self):
+        source = (EXAMPLE / 'ctl_main.c').read_text(encoding='utf-8')
+        self.assertIn('ctl_set_mtr_protect_ov(&protection, real2ctrl(bus_ov_v / CTRL_DCBUS_VOLTAGE_PU_BASE));', source)
+        for platform, peripheral in (('simulate', 'xplt.peripheral.cpp'), ('f280049c', 'xplt.peripheral.c')):
+            xplt = EXAMPLE / 'mcs_pmsm_nt/project' / platform / 'xplt'
+            self.assertIn('#define CTRL_DCBUS_VOLTAGE_PU_BASE', (xplt / 'ctrl_settings.h').read_text(encoding='utf-8'))
+            self.assertIn('CTRL_DC_VOLTAGE_SENSITIVITY, CTRL_DCBUS_VOLTAGE_PU_BASE)',
+                          (xplt / peripheral).read_text(encoding='utf-8'))
+
     def test_all_modes_have_balanced_preprocessor_blocks(self):
         for mode in LOOPS:
             out = self.generate(mode)
@@ -196,12 +205,76 @@ class GeneratedControlCodeTests(unittest.TestCase):
                 settings.write_text(re.sub(r'#define BUILD_LEVEL \(\d+\)', f'#define BUILD_LEVEL ({level})',
                                            original), encoding='utf-8')
                 result = subprocess.run(
-                    ['gcc', '-fsyntax-only', '-std=gnu11', '-Wall', '-Wno-unused-variable',
+                    ['gcc', '-fsyntax-only', '-std=gnu11', '-Wall', '-Wno-unused-variable', '-Dprintf_s=printf',
                      '-Wno-unused-function', f'-I{directory}', f'-I{xplt}', f'-I{gmp}',
                      f'-I{gmp / "csp/linux_simulink"}', f'-I{gmp / "csp/null"}', str(directory / 'ctl_main.c')],
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, f'{mode} level {level}: {result.stderr[-2000:]}')
                 self.assertNotIn('warning', result.stderr, f'{mode} level {level}')
+
+
+def compile_sil_smoke(work: Path, gmp: Path, directory: Path) -> Path | None:
+    """Build tests/sil_smoke/harness.cpp against generated code; None when sources are unavailable."""
+    sources = SIMULATE / 'gmp_src_mgr' / 'gmp_src'
+    if not sources.is_dir():
+        return None
+    harness = ROOT / 'tests' / 'sil_smoke'
+    shutil.copytree(SIMULATE / 'xplt', work / 'xplt')
+    for name in ('user_main.c', 'user_main.h'):
+        shutil.copy2(EXAMPLE / name, directory / name)
+    includes = [f'-I{directory}', f'-I{work / "xplt"}', f'-I{gmp}', f'-I{gmp / "csp/linux_simulink"}',
+                f'-I{harness / "stub"}', '-Dprintf_s=printf', '-w', '-O1']
+    skip = ('windows_', 'stm32', 'spc6l64')
+    objects = []
+    c_files = [p for p in sources.glob('*.c') if not p.name.startswith(skip)]
+    c_files += [directory / 'ctl_main.c', directory / 'user_main.c']
+    for index, source in enumerate(c_files):
+        obj = work / f'{index}_{source.stem}.o'
+        subprocess.run(['gcc', '-c', '-std=gnu11', *includes, str(source), '-o', str(obj)], check=True,
+                       capture_output=True)
+        objects.append(str(obj))
+    for source in (work / 'xplt' / 'xplt.peripheral.cpp', harness / 'harness.cpp'):
+        obj = work / f'{source.stem}.o'
+        subprocess.run(['g++', '-c', '-std=gnu++17', *includes, str(source), '-o', str(obj)], check=True,
+                       capture_output=True)
+        objects.append(str(obj))
+    binary = work / 'sim'
+    subprocess.run(['g++', *objects, '-o', str(binary), '-lm'], check=True, capture_output=True)
+    return binary
+
+
+class SilSmokeTests(unittest.TestCase):
+    """Closed-loop run of the generated controller on the simulate platform with a simple plant."""
+
+    @unittest.skipUnless(shutil.which('gcc') and shutil.which('g++') and find_gmp_root() and os.name != 'nt',
+                         'needs gcc/g++, gmp_pro and a POSIX host')
+    def test_speed_loop_enables_and_runs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            directory = work / 'src'
+            directory.mkdir()
+            generate(directory, LOOPS['pid_speed'])
+            source = directory / 'ctl_main.c'
+            source.write_text(source.read_text(encoding='utf-8').replace(
+                'ctl_set_mech_target_velocity(&mech_ctrl, 0.1);',
+                'ctl_set_mech_target_velocity(&mech_ctrl, 0.333333f);'), encoding='utf-8')
+            try:
+                binary = compile_sil_smoke(work, find_gmp_root(), directory)
+            except subprocess.CalledProcessError as exc:
+                self.fail(f'build failed: {exc.stderr.decode(errors="replace")[-2000:]}')
+            if binary is None:
+                self.skipTest('simulate/gmp_src_mgr/gmp_src has not been deployed')
+            output = subprocess.run([str(binary), '1.5'], capture_output=True, text=True, timeout=120).stdout
+            result = re.search(r'RESULT state=(\d+) run=(\d+) err=0x([0-9a-f]+) w=([-\d.]+)', output)
+            self.assertIsNotNone(result, output[-2000:])
+            state, running, error, speed = int(result[1]), int(result[2]), int(result[3], 16), float(result[4])
+            # CiA402 OPERATION_ENABLED, no protection fault, motor accelerated towards 104.7 rad/s
+            self.assertEqual((state, running, error), (4, 1, 0), output[-2000:])
+            self.assertGreater(speed, 50.0)
+            # simulation enables right after the ADC calibration (no 4 x 100 ms CiA402 delays)
+            enabled = re.search(r'^t=([\d.]+) state=4 run=1', output, re.M)
+            self.assertIsNotNone(enabled, output[-2000:])
+            self.assertLess(float(enabled[1]), 0.45)
 
 
 class F280049cConsistencyTests(unittest.TestCase):
@@ -256,6 +329,17 @@ class F280049cConsistencyTests(unittest.TestCase):
         settings.write_text(text.replace('#define CTRL_BOARD_XTAL_FREQ_MHZ', '// #define CTRL_BOARD_XTAL_FREQ_MHZ'),
                             encoding='utf-8')
         self.assertIn('PWM / 中断频率', self.items('warning'))
+
+    def test_udc_scaling_needs_the_bus_base_macro(self):
+        peripheral = self.project / 'xplt/xplt.peripheral.c'
+        shutil.copy2(TEMPLATE / 'xplt/xplt.peripheral.c', peripheral)
+        text = peripheral.read_text(encoding='utf-8')
+        peripheral.write_text(text.replace('CTRL_DC_VOLTAGE_SENSITIVITY, CTRL_DCBUS_VOLTAGE_PU_BASE)',
+                                           'CTRL_DC_VOLTAGE_SENSITIVITY, CTRL_VOLTAGE_BASE * 1.732f)'), encoding='utf-8')
+        settings = self.project / 'xplt/ctrl_settings.h'
+        settings.write_text(settings.read_text(encoding='utf-8').replace(
+            '#define CTRL_DCBUS_VOLTAGE_PU_BASE', '// #define CTRL_DCBUS_VOLTAGE_PU_BASE'), encoding='utf-8')
+        self.assertIn('母线电压基值', self.items('error'))
 
     def test_internal_reference_is_reported(self):
         text = self.syscfg.read_text(encoding='utf-8')

@@ -1,6 +1,19 @@
 {
+  "schema_version": 1,
+  "protocol_version": 1,
   "transport": "udp",
+  "role": "server",
+  "connection_id": "135cbb78545ae1c4a42a73a69f9a0a7a",
   "target_address": "127.0.0.1",
+  "bind_address": "0.0.0.0",
+  "transmit_port": 12501,
   "receive_port": 12500,
-  "transmit_port": 12501
+  "simulink_to_controller_bytes": 264,
+  "controller_to_simulink_bytes": 200,
+  "connect_timeout_ms": 5000,
+  "startup_io_timeout_ms": 5000,
+  "startup_timeout_enabled": false,
+  "established_io_timeout_ms": 2.0E+6,
+  "established_after_frames": 10,
+  "max_payload": 65536
 }

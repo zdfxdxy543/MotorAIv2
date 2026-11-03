@@ -24,7 +24,9 @@ Dependencies: standard library only
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
 from typing import Any, Dict, Mapping, Optional
 
 from ..config import ProjectContext
@@ -43,9 +45,13 @@ from ..parameters.parameter_history import (
     summarize_optimization_history,
 )
 from ..tool_registry import ToolRegistry
+from ..reporting import report_problem
 from ..utils import read_text_if_exists, truncate_text
 from .automation import AutomationTools
 from .evaluation import EvaluationTools
+
+# Per-evaluation copies of processed.json, beside it (see OptimizationTools._snapshot_processed_result).
+PROCESSED_SNAPSHOT_DIR = "iterations"
 
 
 # LADRC signature parameter names. When both are present in the header, the
@@ -239,6 +245,43 @@ class OptimizationTools:
     def _evaluation_result_path(self) -> Path:
         return self._path_from_automation("evaluation_result", "../log/evaluation_result.json")
 
+    def _simulation_result_path(self) -> Path:
+        return self._path_from_automation("simulation_result", "../log/simulation/processed.json")
+
+    def _snapshot_processed_result(self, history_path: Path) -> Optional[str]:
+        """Keep a copy of this evaluation's processed.json (raw.json is not kept).
+
+        The copy goes to simulation/iterations/NNN_processed.json. The returned path is relative to
+        the history file's folder, so a round archive holding the history and simulation/iterations
+        together still resolves it. At the end of a job the best iteration's copy is put back as
+        processed.json when the last simulation scored lower (app._restore_best_evaluation).
+        """
+        source = self._simulation_result_path()
+        if not source.is_file():
+            return None
+        folder = source.parent / PROCESSED_SNAPSHOT_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        index = len(list(folder.glob("*_processed.json"))) + 1
+        target = folder / f"{index:03d}_processed.json"
+        while target.exists():
+            index += 1
+            target = folder / f"{index:03d}_processed.json"
+        shutil.copy2(source, target)
+        try:
+            return os.path.relpath(target, history_path.parent).replace("\\", "/")
+        except ValueError:  # another drive on Windows
+            return str(target)
+
+    def _evaluated_run_fields(self, extra: Dict[str, Any]) -> Dict[str, Any]:
+        """Add the parameters actually simulated and the processed.json copy of the last evaluation."""
+        last = self._automation().get("_last_tuning_evaluation")
+        if isinstance(last, dict):
+            if isinstance(last.get("parameters"), dict):
+                extra.setdefault("parameters_evaluated", dict(last["parameters"]))
+            if last.get("processed_snapshot"):
+                extra.setdefault("processed_snapshot", last["processed_snapshot"])
+        return extra
+
     def _optimization_history_path(self, raw_path: Optional[str] = None) -> Path:
         if isinstance(raw_path, str) and raw_path.strip():
             return self.ctx.resolve_config_path(raw_path.strip())
@@ -382,6 +425,8 @@ class OptimizationTools:
         context["stage"] = "evaluation"
         context["evaluation_tool_result"] = truncate_text(evaluation_result_text, max_chars)
         context["evaluation_success"] = not self._is_error_text(evaluation_result_text)
+        if not context["evaluation_success"]:
+            report_problem("error", "仿真结果评价失败", evaluation_result_text)
 
         evaluation_result_path = self._evaluation_result_path()
         context["evaluation_result_path"] = str(evaluation_result_path)
@@ -399,10 +444,16 @@ class OptimizationTools:
         # Keep the evaluated parameters before rollback changes the header. The
         # terminal history record must describe the run that produced this score.
         if context['evaluation_success'] and context.get('evaluation_result'):
+            try:
+                processed_snapshot = self._snapshot_processed_result(resolved_history_path)
+            except OSError as exc:
+                processed_snapshot = None
+                context['processed_snapshot_error'] = f"{type(exc).__name__}: {exc}"
             self._automation()['_last_tuning_evaluation'] = {
                 'parameters': dict(context['current_parameters_before_run']),
                 'evaluation_result': context['evaluation_result'],
                 'simulation_success': context['simulation_success'],
+                'processed_snapshot': processed_snapshot,
             }
 
         # ── 最佳分数追踪 & 自动回退 ──────────────────────────────────────
@@ -540,12 +591,12 @@ class OptimizationTools:
                 agent_reason=agent_reason.strip(),
                 simulation_success=bool(simulation_success),
                 parameter_updates=dict(updates),
-                extra={
+                extra=self._evaluated_run_fields({
                     "header_path": str(resolved_header_path),
                     "evaluation_result_path": str(evaluation_result_path),
                     "patch_result": patch_result,
                     "dry_run": bool(dry_run),
-                },
+                }),
             )
 
             if not dry_run:

@@ -115,7 +115,10 @@ def _build_payload(
 
     payload["network_config"] = network_options(backend)
     model = _resolve_config_path(agent_project_path.parent, str(automation["sim_model_path"]))
-    local_contract = model.parent / "network.json"
+    # The controller's own contract; with a project-wide local model it is not the model's directory.
+    controller_contract = automation.get("controller_network_json")
+    local_contract = (_resolve_config_path(agent_project_path.parent, str(controller_contract))
+                      if controller_contract else model.parent / "network.json")
     if local_contract.exists():
         data = _load_json(local_contract)
         if data.get("connection_id"):
