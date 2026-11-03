@@ -35,6 +35,15 @@ Output/
 .DS_Store
 Thumbs.db
 
+# Example build outputs
+/Generate/Example/**/Debug/
+/Generate/Example/**/Release/
+/Generate/Example/**/x64/
+/Generate/Example/**/build/
+/Generate/Example/**/slprj/
+/Generate/Example/**/.vs/
+/Generate/Example/**/*.slxc
+
 # Project specific
 *.bak
 *.slx.autosave
