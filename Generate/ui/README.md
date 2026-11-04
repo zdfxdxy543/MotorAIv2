@@ -25,6 +25,17 @@ pip install -r Generate/ui/requirements.txt
 python Generate/ui/main.py
 ```
 
+API profiles:
+- In Settings, use New to name a profile, then enter its API Key, base URL,
+  and model name. Select a profile from the list to load it; Delete removes it.
+- Save applies the selected profile and all profile changes. Cancel discards
+  the changes. Existing connection settings are retained as a named profile.
+- Use the eye action inside the API Key field to show or hide the key.
+  Switching profiles or reopening Settings masks it again.
+- Profiles use the existing local `motorai_settings.json` storage (including
+  `MOTORAI_SETTINGS_PATH` when set). Keys are masked in the UI; this file is
+  ignored by Git and is not encrypted. Keep it private and out of shared archives.
+
 Notes:
 - Keep `ui_main.py` focused on application assembly. Put new UI features in
   `widgets/`, `panels/`, `workflow/`, or `dialogs/` according to their responsibility.
