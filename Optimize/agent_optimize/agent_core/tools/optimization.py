@@ -24,12 +24,13 @@ Dependencies: standard library only
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import shutil
+from shutil import copy2
 from typing import Any, Dict, Mapping, Optional
 
 from ..config import ProjectContext
+from ..checkpoint import write_result_json
+from ..iteration_archive import IterationArchive
 from ..constants import DEFAULT_MAX_CHARS
 from ..evaluation.result_writer import write_json_result
 from ..parameters.parameter_header_editor import (
@@ -49,9 +50,6 @@ from ..reporting import report_problem
 from ..utils import read_text_if_exists, truncate_text
 from .automation import AutomationTools
 from .evaluation import EvaluationTools
-
-# Per-evaluation copies of processed.json, beside it (see OptimizationTools._snapshot_processed_result).
-PROCESSED_SNAPSHOT_DIR = "iterations"
 
 
 # LADRC signature parameter names. When both are present in the header, the
@@ -248,29 +246,10 @@ class OptimizationTools:
     def _simulation_result_path(self) -> Path:
         return self._path_from_automation("simulation_result", "../log/simulation/processed.json")
 
-    def _snapshot_processed_result(self, history_path: Path) -> Optional[str]:
-        """Keep a copy of this evaluation's processed.json (raw.json is not kept).
-
-        The copy goes to simulation/iterations/NNN_processed.json. The returned path is relative to
-        the history file's folder, so a round archive holding the history and simulation/iterations
-        together still resolves it. At the end of a job the best iteration's copy is put back as
-        processed.json when the last simulation scored lower (app._restore_best_evaluation).
-        """
-        source = self._simulation_result_path()
-        if not source.is_file():
-            return None
-        folder = source.parent / PROCESSED_SNAPSHOT_DIR
-        folder.mkdir(parents=True, exist_ok=True)
-        index = len(list(folder.glob("*_processed.json"))) + 1
-        target = folder / f"{index:03d}_processed.json"
-        while target.exists():
-            index += 1
-            target = folder / f"{index:03d}_processed.json"
-        shutil.copy2(source, target)
-        try:
-            return os.path.relpath(target, history_path.parent).replace("\\", "/")
-        except ValueError:  # another drive on Windows
-            return str(target)
+    def _snapshot_processed_result(self, history_path: Path, parameters: dict, evaluation: dict) -> Optional[str]:
+        """The full iteration archive owns the waveform; history only references it."""
+        archive = self.ctx._active_iteration_archive
+        return archive.evaluated(parameters, evaluation, history_path)
 
     def _evaluated_run_fields(self, extra: Dict[str, Any]) -> Dict[str, Any]:
         """Add the parameters actually simulated and the processed.json copy of the last evaluation."""
@@ -350,6 +329,37 @@ class OptimizationTools:
         return text.lstrip().startswith("OK:")
 
     def run_one_tuning_iteration(
+        self, *, header_path: Optional[str] = None, evaluation_config_path: Optional[str] = None,
+        allow_unknown_metrics: bool = False, include_traceback: bool = False,
+        history_path: Optional[str] = None, history_limit: int = 5,
+        max_chars: int = DEFAULT_MAX_CHARS,
+    ) -> str:
+        kwargs = dict(header_path=header_path, evaluation_config_path=evaluation_config_path,
+                      allow_unknown_metrics=allow_unknown_metrics, include_traceback=include_traceback,
+                      history_path=history_path, history_limit=history_limit, max_chars=max_chars)
+        header = self._resolve_header_path(kwargs.get('header_path'))
+        history = self._optimization_history_path(kwargs.get('history_path'))
+        archive = IterationArchive(self.ctx, history, header)
+        if kwargs.get('evaluation_config_path'):
+            config_path = Path(kwargs['evaluation_config_path']).expanduser().resolve()
+            if config_path.is_file():
+                copy2(config_path, archive.log / 'evaluation_config.json')
+        if hasattr(self.ctx, '_turn_archives'):
+            self.ctx._turn_archives.append(archive)
+        context: Dict[str, Any] = {}
+        try:
+            result = self._run_one_tuning_iteration(**kwargs)
+            try:
+                context = json.loads(result)
+            except ValueError:
+                context = {'status': 'failed', 'error': result}
+            archive.finish(context)
+            return result
+        except BaseException as exc:
+            archive.finish(context, f'{type(exc).__name__}: {exc}')
+            raise
+
+    def _run_one_tuning_iteration(
         self,
         *,
         header_path: Optional[str] = None,
@@ -445,7 +455,8 @@ class OptimizationTools:
         # terminal history record must describe the run that produced this score.
         if context['evaluation_success'] and context.get('evaluation_result'):
             try:
-                processed_snapshot = self._snapshot_processed_result(resolved_history_path)
+                processed_snapshot = self._snapshot_processed_result(
+                    resolved_history_path, context['current_parameters_before_run'], context['evaluation_result'])
             except OSError as exc:
                 processed_snapshot = None
                 context['processed_snapshot_error'] = f"{type(exc).__name__}: {exc}"
@@ -601,6 +612,9 @@ class OptimizationTools:
 
             if not dry_run:
                 append_optimization_history(resolved_history_path, record)
+                archive = getattr(self.ctx, '_active_iteration_archive', None)
+                if archive is not None:
+                    write_result_json(archive.log / 'parameter_update.json', record)
 
             history_summary = summarize_optimization_history(resolved_history_path, limit=5)
 

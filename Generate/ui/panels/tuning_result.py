@@ -421,9 +421,10 @@ class TuningResultPanel(QWidget):
                 if project_dir is not None:
                     candidate_tuning = (
                         project_dir / 'rounds' / f'round_{best_round:02d}'
-                        / 'candidates' / candidate_id / 'log' / 'optimize'
-                        / 'tuning_result.json'
+                        / 'candidates' / candidate_id / 'tuning_result.json'
                     )
+                    if not candidate_tuning.exists():
+                        candidate_tuning = candidate_tuning.parent / 'log/optimize/tuning_result.json'
                     if candidate_tuning.exists():
                         global_best_score = float(score_val)
                         global_best_path = candidate_tuning
@@ -482,7 +483,9 @@ class TuningResultPanel(QWidget):
             return None
 
         result_path = self._candidate_result_from_competition(payload)
-        return result_path.parent.parent.parent if result_path is not None else None
+        if result_path is None:
+            return None
+        return result_path.parents[2] if result_path.parent.name == 'optimize' else result_path.parent
 
     def _resolve_result_source(self):
         root_result = self._tuning_result_path()
