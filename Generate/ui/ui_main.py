@@ -990,6 +990,8 @@ class MainWindow(QMainWindow):
                 if result.get('status') == 'running':
                     result['status'] = 'paused'
                     write_result_json(result_file, result)
+                    from Competition.candidate_archive import finalize_candidate
+                    finalize_candidate(result_file.parents[2], status='paused')
             except (OSError, ValueError):
                 pass
         panel.append_chat_for_project('assistant', '调优已暂停，已完成的迭代和参数已保留。输入“继续运行”可恢复；中断的仿真会重新执行。', project)

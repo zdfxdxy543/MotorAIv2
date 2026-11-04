@@ -22,6 +22,7 @@ if str(MOTORAI_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTORAI_ROOT))
 
 from Competition.candidate_evidence import write_candidate_evidence  # noqa: E402
+from Competition.candidate_archive import archive_candidate, finalize_candidate
 from Competition.f280049c_project import copy_f280049c_project  # noqa: E402
 from Optimize.agent_optimize.agent_core.checkpoint import load_checkpoint
 from Competition.competition_workspace import (  # noqa: E402
@@ -170,6 +171,7 @@ def run_optimize_for_candidate(candidate_dir: Path, *, dry_run: bool, resume: bo
             except Exception:
                 pass
             print(f'[progress] {candidate_id_value}：此前已完成，保留原结果。', flush=True)
+            finalize_candidate(candidate_dir)
             return {'candidate_id': candidate_id_value, 'status': 'completed',
                     'returncode': 0, 'resumed_completed': True, 'outputs': outputs}
 
@@ -237,6 +239,8 @@ def run_optimize_for_candidate(candidate_dir: Path, *, dry_run: bool, resume: bo
             outputs["candidate_evidence"] = str(evidence_path.resolve())
         except Exception:
             pass  # 证据生成失败不阻塞 optimize 流程
+
+    finalize_candidate(candidate_dir, status=None if returncode == 0 else 'failed')
 
     return {
         "candidate_id": candidate_id_value,
@@ -504,50 +508,9 @@ def run_competition(
         for cdir in sorted((project_root / "candidates").glob("candidate_*")):
             if cdir.is_dir():
                 round_backup = project_root / "rounds" / f"round_{prev_round:02d}" / "candidates" / cdir.name
-                # 源码
-                src_dir = cdir / "src"
-                if src_dir.is_dir():
-                    backup_src = round_backup / "src"
-                    backup_src.parent.mkdir(parents=True, exist_ok=True)
-                    if backup_src.exists():
-                        shutil.rmtree(backup_src)
-                    shutil.copytree(src_dir, backup_src)
-                    # A historical winner must remain an importable CCS project
-                    # with links to its own archived control sources.
-                    if (cdir / 'project/f280049c/.project').is_file():
-                        configured_gmp = project_data.get('gmp_path')
-                        copy_f280049c_project(
-                            round_backup, template=cdir,
-                            gmp_root=Path(configured_gmp) if configured_gmp else None,
-                        )
-                # 优化产物
-                log_opt = cdir / "log" / "optimize"
-                if log_opt.is_dir():
-                    backup_log = round_backup / "log" / "optimize"
-                    backup_log.mkdir(parents=True, exist_ok=True)
-                    for name in ("tuning_result.json", "evaluation_result.json",
-                                 "evaluation_config.json", "evaluation_summary.txt",
-                                 "optimization_history.jsonl", "agent_project.json",
-                                 "candidate_evidence.json"):
-                        src_file = log_opt / name
-                        if src_file.exists():
-                            shutil.copy2(src_file, backup_log / name)
-                    # 仿真波形数据
-                    sim_dir = log_opt / "simulation"
-                    if sim_dir.is_dir():
-                        backup_sim = backup_log / "simulation"
-                        backup_sim.mkdir(parents=True, exist_ok=True)
-                        for sim_name in ("processed.json", "raw.json", "scope_channel_map.json"):
-                            src_sim = sim_dir / sim_name
-                            if src_sim.exists():
-                                shutil.copy2(src_sim, backup_sim / sim_name)
-                        # 每次评价的 processed.json 副本（history 中 processed_snapshot 按相对路径引用）
-                        iterations_dir = sim_dir / "iterations"
-                        if iterations_dir.is_dir():
-                            backup_iterations = backup_sim / "iterations"
-                            if backup_iterations.exists():
-                                shutil.rmtree(backup_iterations)
-                            shutil.copytree(iterations_dir, backup_iterations)
+                archive_candidate(cdir, round_backup,
+                                  migrate_legacy=not (round_backup / 'candidate_summary.json').is_file(),
+                                  gmp_root=project_data.get('gmp_path'))
 
         # ── 清理跨轮污染文件 ──────────────────────────────────────
         # 备份完成后删除 optimization_history.jsonl 和
@@ -675,6 +638,12 @@ def run_competition(
                 print(f"  [tuning_policy] auto-complete failed for {cdir.name}: {exc}", file=sys.stderr)
 
     optimize_results: list[dict[str, Any]] = []
+    if not dry_run:
+        for candidate_dir in candidate_dirs:
+            target = project_root / 'rounds' / f'round_{round_number:02d}' / 'candidates' / candidate_dir.name
+            if not resume_optimization:
+                archive_candidate(candidate_dir, target, status='ready' if generate_all_ok else 'failed',
+                                  include_optimization=False, gmp_root=project_data.get('gmp_path'))
     if not skip_optimize and generate_all_ok:
         if not dry_run:
             # Candidate paths and requirements can be identical across rounds.
@@ -684,9 +653,13 @@ def run_competition(
                 if candidate_json.exists():
                     candidate_data = load_json_object(candidate_json)
                     candidate_data['_optimization_run_id'] = run_id
+                    candidate_data['_archive_candidate_dir'] = str(
+                        project_root / 'rounds' / f'round_{round_number:02d}' / 'candidates' / candidate_dir.name)
+                    candidate_data['_round_number'] = round_number
                     temporary = candidate_json.with_name(candidate_json.name + '.tmp')
                     write_json(temporary, candidate_data)
                     os.replace(temporary, candidate_json)
+                    write_json(Path(candidate_data['_archive_candidate_dir']) / 'candidate.json', candidate_data)
             save_phase('optimization')
         optimize_results = (run_optimize(candidate_dirs, parallel=optimize_parallel, dry_run=dry_run, resume=True)
                             if resume_optimization else

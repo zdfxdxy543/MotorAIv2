@@ -308,21 +308,6 @@ def _read_json(path: Path) -> dict[str, Any]:
     return {}
 
 
-def _latest_round(project_root: Path) -> int:
-    """找到已完成的最大轮次编号。"""
-    rounds_dir = project_root / "rounds"
-    if not rounds_dir.is_dir():
-        return 0
-    best = 0
-    for d in rounds_dir.glob("round_*"):
-        if d.is_dir():
-            try:
-                best = max(best, int(d.name.replace("round_", "")))
-            except ValueError:
-                pass
-    return best
-
-
 def _all_rounds(project_root: Path) -> list[int]:
     """返回所有可用轮次编号（升序）。"""
     rounds_dir = project_root / "rounds"
@@ -330,7 +315,7 @@ def _all_rounds(project_root: Path) -> list[int]:
         return []
     result: list[int] = []
     for d in rounds_dir.glob("round_*"):
-        if d.is_dir():
+        if d.is_dir() and (d / 'round_feedback.json').is_file():
             try:
                 result.append(int(d.name.replace("round_", "")))
             except ValueError:
@@ -345,29 +330,25 @@ def _latest_round(project_root: Path) -> int:
 
 
 def _find_processed_json(project_root: Path, candidate_id: str, round_number: int | None = None) -> Path | None:
-    """为指定 candidate 查找 simulation/processed.json。
-
-    当 round_number 为 None 或等于 latest 时，使用 candidates/ 当前数据；
-    否则从 rounds/round_NN/ 备份中读取。
-    """
+    """Read this round's best iteration, with support for pre-archive workspaces."""
     latest = _latest_round(project_root)
+    rn = round_number if round_number is not None else latest
+    archived = project_root / 'rounds' / f'round_{rn:02d}' / 'candidates' / candidate_id
+    summary_path = archived / 'candidate_summary.json'
+    if summary_path.is_file():
+        best = str(_read_json(summary_path).get('best_iteration_id') or '')
+        if best.startswith('iteration_') and best.removeprefix('iteration_').isdigit():
+            proc = archived / best / 'log/simulation/processed.json'
+            return proc if proc.is_file() else None
+        return None
     if round_number is None or round_number == latest:
         # 最新一轮：用 candidates/ 当前数据
         direct = project_root / "candidates" / candidate_id / "log" / "optimize" / "simulation" / "processed.json"
         if direct.exists():
             return direct
-    # 指定历史轮次或 candidates/ 不存在：走 rounds 备份
-    if round_number is not None and round_number != latest:
-        proc = project_root / "rounds" / f"round_{round_number:02d}" / "candidates" / candidate_id / "log" / "optimize" / "simulation" / "processed.json"
-        if proc.exists():
-            return proc
-    # 兜底：逐轮回退
-    rounds_dir = project_root / "rounds"
-    if rounds_dir.is_dir():
-        for rd in sorted(rounds_dir.glob("round_*"), reverse=True):
-            proc = rd / "candidates" / candidate_id / "log" / "optimize" / "simulation" / "processed.json"
-            if proc.exists():
-                return proc
+    proc = archived / 'log/optimize/simulation/processed.json'
+    if proc.is_file():
+        return proc
     return None
 
 
@@ -596,7 +577,11 @@ class ResultChartsPanel(QWidget):
             return
         rn = self._current_round
         candidate_dirs = getattr(self, "_candidate_dirs", [])
+        archived_candidates = project_root / 'rounds' / f'round_{rn:02d}' / 'candidates'
+        if archived_candidates.is_dir():
+            candidate_dirs = sorted(d for d in archived_candidates.glob('candidate_*') if d.is_dir())
         if not candidate_dirs:
+            self._show_empty_all()
             return
 
         # ── 读取对应轮次的 feedback ──────────────────────────────────

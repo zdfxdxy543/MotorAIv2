@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import ProjectContext, load_project_context
 from .checkpoint import job_signature, load_checkpoint, write_result_json
+from .iteration_archive import capture_turn, recover_interrupted_iterations, save_candidate_result
 from .llm import LLMClient
 from .prompts import SYSTEM_PROMPT
 from .tool_registry import ToolRegistry
@@ -742,6 +743,16 @@ def run_headless_job(
     stop_conditions = job.get("stop_conditions") or {}
     max_iterations = int(job.get("max_iterations", 1))
     max_tool_rounds = int(options.get("max_tool_rounds_per_turn", DEFAULT_HEADLESS_MAX_TOOL_ROUNDS))
+    archive_dir = Path(job.get('_archive_candidate_dir') or job_file.parent).resolve()
+    _ensure_automation_config(ctx).update(iteration_archive_root=str(archive_dir),
+                                        _archive_job_file=str(job_file))
+    history_path = OptimizationTools(ctx)._optimization_history_path()
+    recover_interrupted_iterations(ctx, history_path.parent)
+
+    def save_result():
+        # The job checkpoint remains authoritative, even if an evidence copy fails.
+        write_result_json(result_file, result)
+        save_candidate_result(ctx, result)
 
     use_job_file_as_evaluation_config = _is_direct_evaluation_job(job)
     if use_job_file_as_evaluation_config:
@@ -775,7 +786,7 @@ def run_headless_job(
             print(f"[stage] 恢复任务，已完成 {result['iterations_completed']}/{max_iterations} 次迭代。", flush=True)
         else:
             print('[stage] 需求已变化或没有有效检查点，将保留当前参数并重新评价。', flush=True)
-    write_result_json(result_file, result)
+    save_result()
 
     # ── 注入 tuning_policy.allowed_parameters 到工具层（含自动补全） ──
     # 1）从 job JSON 读取用户显式配置的白名单；
@@ -867,7 +878,7 @@ def run_headless_job(
             "nonexistent_in_policy": sorted(nonexistent),
             "is_coverage_complete": (len(missing) == 0 or len(auto_added) == len(missing)) and len(removed) == len(nonexistent),
         }
-        write_result_json(result_file, result)
+        save_result()
 
     elif allowed_params:
         # header 不存在但有白名单：仍然注入，不做补全
@@ -895,7 +906,7 @@ def run_headless_job(
                 "task_type, objective, signals, and metrics. The job file is used "
                 "directly as the evaluation config."
             )
-            write_result_json(result_file, result)
+            save_result()
         elif not bool(options.get("skip_evaluation_config_setup", False)):
             print("[headless] preparing evaluation_config")
             messages.append({"role": "user", "content": _build_setup_prompt(job, job_file)})
@@ -908,7 +919,7 @@ def run_headless_job(
                 allowed_tool_names=["write_evaluation_config"],
             )
             result["setup_summary"] = setup_message.get("content")
-            write_result_json(result_file, result)
+            save_result()
 
         for iteration in range(int(result['iterations_completed']) + 1, max_iterations + 1):
             print(f"[headless] starting iteration {iteration}/{max_iterations}")
@@ -924,14 +935,17 @@ def run_headless_job(
             if iteration < max_iterations:
                 iteration_tools.append("apply_parameter_update_and_record")
 
-            final_message = run_agent_turn(
-                llm,
-                registry,
-                messages,
-                max_tool_rounds=max_tool_rounds,
-                echo_tools=True,
-                allowed_tool_names=iteration_tools,
-            )
+            with capture_turn(ctx, iteration, messages):
+                final_message = run_agent_turn(
+                    llm,
+                    registry,
+                    messages,
+                    max_tool_rounds=max_tool_rounds,
+                    echo_tools=True,
+                    allowed_tool_names=iteration_tools,
+                )
+                for archive in ctx._turn_archives:
+                    write_result_json(archive.log / 'agent_decision.json', final_message)
 
             latest_evaluation = _load_latest_evaluation_result(ctx)
             compact_evaluation = _compact_evaluation_summary(latest_evaluation)
@@ -956,11 +970,11 @@ def run_headless_job(
                 if restored:
                     result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
                     result["final_evaluation_source"] = restored
-                write_result_json(result_file, result)
+                save_result()
                 print(f"[headless] stop conditions met after iteration {iteration}")
                 return 0
 
-            write_result_json(result_file, result)
+            save_result()
 
         result["status"] = "completed"
         result["stop_reason"] = "max_iterations_reached"
@@ -979,7 +993,7 @@ def run_headless_job(
             result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
             result["final_evaluation_source"] = restored
 
-        write_result_json(result_file, result)
+        save_result()
         print(f"[headless] completed {max_iterations} iteration(s). result={result_file}")
         return 0
 
@@ -995,7 +1009,7 @@ def run_headless_job(
         )
         try:
             result["final_evaluation"] = _compact_evaluation_summary(_load_latest_evaluation_result(ctx))
-            write_result_json(result_file, result)
+            save_result()
         except Exception:
             pass
         print(f"[headless] failed: {type(exc).__name__}: {exc}", file=sys.stderr)

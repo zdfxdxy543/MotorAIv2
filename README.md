@@ -11,3 +11,4 @@ Motor AI for GMP
 - [项目说明：原理、结构、配置与使用](PROJECT_OVERVIEW.md)
 - [硬件适配交接：修改清单、验证证据与待办](HANDOFF.md)
 - [main_testing：分支功能迁移与验证](MAIN_TESTING_HANDOFF.md)
+- [参数迭代日志归档：目录、保存时机与兼容](docs/iteration-log-archives.md)
