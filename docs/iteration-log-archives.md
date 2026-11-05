@@ -76,11 +76,37 @@ candidate 归档下面没有额外的 `log/` 或 `iterations/` 层。
 
 ## 读取及兼容
 
-图表通过本轮 `candidate_summary.json` 读取最佳迭代的 processed，仍按 candidate
-叠加显示。此次没有添加逐 turn 波形选择界面。
-缺少所选轮次的波形时不再拿其他 round 的波形代替。
-轮次下拉框只列出已有 `round_feedback.json` 的轮次，提前生成的下一轮策略目录
-不会被误认为已完成的轮次。结果页兼容新的 candidate 根目录汇总文件和旧路径。
+“仿真图表”面板（`Generate/ui/panels/result_charts.py`）直接读取本轮的
+`iteration_NNN` 归档（读取层 `Generate/ui/core/round_archive.py`，绘制函数
+`Generate/ui/panels/result_chart_plots.py`），每完成一次迭代即可显示，不必等本轮写出
+`round_feedback.json`。面板可见时每 3 s 检查一次归档，有变化才重绘。四张图（2×2）：
+
+- 速度响应波形（下拉选方案）：“所有 candidate”画各方案本轮最佳那次；单个 candidate
+  画本轮每次有波形的迭代，先后由浅到深，最佳加粗，参数已回退的那次为虚线。
+  附目标线、±容差带（取 settling_time 的 tolerance_ratio）和
+  使能前阴影（`log/build/run_exe.log` 的 `output enabled` 时刻）；发散曲线按目标值截断纵轴。
+- 分项指标（跟随波形图的方案）：行为需求中的指标，列为逐次迭代或各方案最佳；格内为
+  实测值与得分，要求值取指标的 `good_threshold`；按单项最低分（`stop_conditions.metric_score_min`）
+  着色。分数向下取一位小数，避免 79.97 显示成“80 分”。
+- 参数调优变化量（下拉选方案，选单个波形方案时自动跟随）：基准为本轮第 1 次迭代的
+  `parameters.json`，终值为本轮最佳那次的 `parameters.json`。
+- 得分变化：本轮全部方案的逐次总分，空心点为已回退，× 为失败/中断，★ 为最佳，
+  虚线为 `stop_conditions.overall_score_min`。
+
+最佳迭代与 `update_summary` 的规则相同（成功评价中分数最高者，并列取最早）。
+缺少所选轮次的波形时不拿其他 round 的波形代替。轮次下拉框列出已有
+`round_feedback.json` 或已有迭代归档的轮次，提前生成的下一轮策略目录不会列出。
+没有 `iteration_NNN` 的旧版工程，每个 candidate 退化为一条“最终”记录
+（`log/optimize/`；最后一轮从工作区 `candidates/` 读取），参数变化量用
+`round_feedback.json` 的 `final_parameters`（基准为生成初值），得分变化图不显示。
+
+“调优结果”面板的结果摘要同样由本地数据生成（`Generate/ui/core/result_summary.py`），
+打开即显示、不调用大模型：取所有轮次中分数最高的一次成功评价（并列取更早者），列出总分与
+各停止条件是否满足、各单项（实测值、要求值、得分，单项按 `metric_score_min` 判定达标）及未达标项、
+最佳出现在第几轮哪个方案第几次迭代、该次的 `parameters.json`。没有逐次归档时退回
+`tuning_result.json` 的 `final_evaluation`。调优 Agent 最后一次发言（`assistant_summary`，英文）放在
+可折叠的“Agent 分析”中，展开时才用设置中保存的 API 方案（`motorai_settings.json` 的 `llm`）翻译，
+译文按原文 SHA-256 缓存在 `<项目>/log/ui/agent_analysis_zh.json`，原文不变时不再请求。
 
 继续旧版本工作区时，进入下一轮前可以将已有的 waveform-only 副本转入三级目录，
 并标注 `legacy_partial`。旧版本没有保存的原始波形、参数或日志无法补回。

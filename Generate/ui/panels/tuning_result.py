@@ -12,14 +12,45 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt5.QtCore import QFileSystemWatcher
+from PyQt5.QtCore import QFileSystemWatcher, QThread, pyqtSignal
 from PyQt5.QtCore import Qt
+import html
 import json
 import os
 from pathlib import Path
 
-from widgets.chat import TranslationWorker
+import core.paths  # noqa: F401 — 把仓库根目录加入 sys.path（motorai_config）
+from core import result_summary as rsum
+from motorai_config import get_llm_settings, load_settings
+from widgets.chat import call_ui_chat_model
 from styles.theme import current_theme, ghost_button_qss
+
+
+class AgentAnalysisTranslator(QThread):
+    """把调优 Agent 的英文分析译成中文；使用设置中保存的 API 方案（接口地址、模型、Key）。"""
+
+    success = pyqtSignal(str, str, str)   # digest, translated, model
+    failure = pyqtSignal(str, str)        # digest, error
+
+    def __init__(self, digest: str, original: str, parent=None):
+        super().__init__(parent)
+        self.digest = digest
+        self.original = original
+
+    def run(self):
+        try:
+            llm = get_llm_settings(load_settings())
+            if not llm.get('api_key'):
+                raise RuntimeError('设置中没有 API Key，请在“设置 → API 配置方案”中填写')
+            if not llm.get('base_url') or not llm.get('model'):
+                raise RuntimeError('设置中没有接口地址或模型名称')
+            translated = call_ui_chat_model(self.original, rsum.TRANSLATION_SYSTEM_PROMPT,
+                                            temperature=llm.get('temperature', 0.2))
+            if not str(translated or '').strip():
+                raise RuntimeError('模型返回为空')
+            self.success.emit(self.digest, str(translated), str(llm.get('model')))
+        except Exception as exc:
+            self.failure.emit(self.digest, str(exc))
 
 
 def _short_id(candidate_id: str) -> str:
@@ -33,15 +64,16 @@ class TuningResultPanel(QWidget):
     def __init__(self, project_json_getter=None, parent=None):
         super().__init__(parent)
         self.project_json_getter = project_json_getter
-        self._current_result_key = ''
-        self._current_summary_key = ''
-        self._translated_summary = ''
-        self._current_score = None
-        self._current_summary_text = ''
         self._competition_details_data = {}
-        self._translation_worker = None
-        self._pending_refresh = False
         self._last_source_path = ''
+        # Agent 分析：原文、译文、是否展开、翻译线程
+        self._agent_original = ''
+        self._agent_digest = ''
+        self._agent_translation = ''
+        self._agent_model = ''
+        self._agent_error = ''
+        self._agent_show_original = False
+        self._agent_worker = None
         self._watcher = QFileSystemWatcher(self)
         self._watcher.fileChanged.connect(self._on_watch_triggered)
         self._watcher.directoryChanged.connect(self._on_watch_triggered)
@@ -124,6 +156,7 @@ class TuningResultPanel(QWidget):
         summary_title.setStyleSheet(f'font-size:12px;font-weight:600;color:{t.text_strong};')
         summary_layout.addWidget(summary_title)
         self.summary_label = QLabel('等待生成调优结果…')
+        self.summary_label.setTextFormat(Qt.RichText)
         self.summary_label.setWordWrap(True)
         self.summary_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.summary_label.setStyleSheet(f'font-size:13px;color:{t.text};line-height:1.6;')
@@ -139,6 +172,45 @@ class TuningResultPanel(QWidget):
         self.reason_title.hide()
         self.reason_label.hide()
         result_layout.addWidget(self.summary_card)
+
+        self.agent_card = QFrame()
+        self.agent_card.setObjectName('agentCard')
+        self.agent_card.setStyleSheet(self._card_qss('agentCard'))
+        agent_layout = QVBoxLayout(self.agent_card)
+        agent_layout.setContentsMargins(12, 8, 12, 8)
+        agent_layout.setSpacing(6)
+        agent_header = QHBoxLayout()
+        agent_header.setSpacing(6)
+        self.agent_toggle = QPushButton('▸ Agent 分析')
+        self.agent_toggle.setCheckable(True)
+        self.agent_toggle.setCursor(Qt.PointingHandCursor)
+        self.agent_toggle.setToolTip('调优 Agent 最后一次迭代后的分析（英文原文）。展开后用设置中的模型翻译，译文会缓存。')
+        self.agent_toggle.setStyleSheet(
+            f'QPushButton{{font-size:12px;font-weight:600;color:{t.text_strong};background:transparent;'
+            f'border:none;padding:0;text-align:left;}}'
+            f'QPushButton:hover{{color:{t.primary};}}'
+        )
+        self.agent_toggle.toggled.connect(self._on_agent_toggled)
+        agent_header.addWidget(self.agent_toggle)
+        agent_header.addStretch()
+        self.agent_status = QLabel('')
+        self.agent_status.setStyleSheet(f'font-size:11px;color:{t.muted};')
+        agent_header.addWidget(self.agent_status)
+        self.agent_switch_btn = QPushButton('查看原文')
+        self.agent_switch_btn.setStyleSheet(ghost_button_qss(padding='2px 8px'))
+        self.agent_switch_btn.clicked.connect(self._on_agent_switch)
+        self.agent_switch_btn.hide()
+        agent_header.addWidget(self.agent_switch_btn)
+        agent_layout.addLayout(agent_header)
+        self.agent_label = QLabel()
+        self.agent_label.setTextFormat(getattr(Qt, 'MarkdownText', Qt.PlainText))
+        self.agent_label.setWordWrap(True)
+        self.agent_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.agent_label.setStyleSheet(f'font-size:13px;color:{t.text};')
+        self.agent_label.hide()
+        agent_layout.addWidget(self.agent_label)
+        self.agent_card.hide()
+        result_layout.addWidget(self.agent_card)
 
         self.candidates_card = QFrame()
         self.candidates_card.setObjectName('candidatesCard')
@@ -198,39 +270,6 @@ class TuningResultPanel(QWidget):
         if callable(self.project_json_getter):
             return self.project_json_getter()
         return None
-
-    @staticmethod
-    def _normalize_summary(summary):
-        if summary is None:
-            return ''
-        if isinstance(summary, str):
-            return summary.strip()
-        if isinstance(summary, (list, tuple)):
-            parts = []
-            for item in summary:
-                if isinstance(item, str):
-                    text = item.strip()
-                else:
-                    text = json.dumps(item, ensure_ascii=False, indent=2)
-                if text:
-                    parts.append(text)
-            return '\n'.join(parts).strip()
-        if isinstance(summary, dict):
-            return json.dumps(summary, ensure_ascii=False, indent=2).strip()
-        return str(summary).strip()
-
-    def _result_summary_text(self, payload):
-        if not isinstance(payload, dict):
-            return ''
-        rounds = payload.get('rounds')
-        if isinstance(rounds, list):
-            for item in reversed(rounds):
-                if not isinstance(item, dict):
-                    continue
-                text = self._normalize_summary(item.get('assistant_summary'))
-                if text:
-                    return text
-        return self._normalize_summary(payload.get('setup_summary'))
 
     @staticmethod
     def _format_score(value):
@@ -661,33 +700,34 @@ class TuningResultPanel(QWidget):
         else:
             self.candidates_card.hide()
 
-    def _render(self, score_value, translated_summary, source_path_text, status_text=None, competition_details=None):
-        details = competition_details if isinstance(competition_details, dict) else {}
-        self.score_label.setText(self._format_score(score_value))
+    # ── 结果摘要 ──────────────────────────────────────────────────────
 
-        satisfied = details.get('requirement_satisfied')
-        normalized_status = str(status_text or '')
-        if '失败' in normalized_status or '异常' in normalized_status:
+    @staticmethod
+    def _summary_colors():
+        t = current_theme()
+        return {'text': t.text, 'muted': t.muted, 'good': t.success_text, 'bad': t.error_text}
+
+    def _render(self, score_value, summary_html, source_path, all_met=None, details=None, message=''):
+        details = details if isinstance(details, dict) else {}
+        if isinstance(score_value, (int, float)):
+            self.score_label.setText(rsum._fmt_score(float(score_value)))
+        else:
+            self.score_label.setText('—')
+
+        if score_value is None:
             self._hide_status_badge()
-        elif satisfied is True:
+        elif all_met is True or (all_met is None and details.get('requirement_satisfied') is True):
             self._set_status_badge('满足需求', 'success')
-        elif score_value is None:
-            self._hide_status_badge()
-        elif '正在翻译' in normalized_status:
-            self._hide_status_badge()
-        elif satisfied is False:
+        elif all_met is False or details.get('requirement_satisfied') is False:
             self._set_status_badge('继续调优')
         else:
             self._set_status_badge('调优完成', 'success')
 
-        body = (translated_summary or '').strip()
-        if body:
-            self.summary_label.setText(body)
-        elif score_value is None:
-            self.summary_label.setText('运行调优后，这里将显示评分、结果摘要和候选方案对比。')
+        if summary_html:
+            self.summary_label.setText(summary_html)
         else:
-            self.summary_label.setText('正在整理调优结果…')
-        self.summary_card.setToolTip(normalized_status)
+            self.summary_label.setText(html.escape(
+                message or '运行调优后，这里将显示评分、结果摘要和候选方案对比。'))
 
         reason = str(details.get('winner_reason') or '').strip()
         self.reason_label.setText(reason)
@@ -695,105 +735,181 @@ class TuningResultPanel(QWidget):
         self.reason_label.setVisible(bool(reason))
         self._populate_candidates(details)
 
-        if source_path_text:
-            source_path = Path(source_path_text)
-            self.source_label.setText(f'来源：{source_path.name}')
+        if source_path:
+            source_path = Path(source_path)
+            project_dir = self._project_dir()
+            try:
+                shown = source_path.relative_to(project_dir) if project_dir else source_path.name
+            except ValueError:
+                shown = source_path.name
+            self.source_label.setText(f'来源：{shown}')
             self.source_label.setToolTip(str(source_path))
         else:
-            self.source_label.setText('来源：尚未生成 tuning_result.json')
+            self.source_label.setText('来源：尚无调优结果')
             self.source_label.setToolTip('')
 
-    def _start_translation(self, summary_key: str, summary_text: str):
-        if self._translation_worker is not None and self._translation_worker.isRunning():
-            self._pending_refresh = True
-            return
-
-        self._translation_worker = TranslationWorker(summary_key, summary_text, self)
-        self._translation_worker.success.connect(self._on_translation_success)
-        self._translation_worker.failure.connect(self._on_translation_failure)
-        self._translation_worker.finished.connect(self._on_translation_finished)
-        self._translation_worker.start()
-
-    def _on_translation_success(self, summary_key: str, translated_text: str):
-        if summary_key != self._current_summary_key:
-            return
-        self._translated_summary = translated_text.strip()
-        self._render(
-            self._current_score,
-            self._translated_summary,
-            self._last_source_path,
-            '翻译完成',
-            self._competition_details_data,
-        )
-
-    def _on_translation_failure(self, summary_key: str, error_text: str):
-        if summary_key != self._current_summary_key:
-            return
-        fallback = self._current_summary_text or '翻译失败：' + error_text
-        self._translated_summary = fallback
-        self._render(
-            self._current_score,
-            self._translated_summary,
-            self._last_source_path,
-            f'翻译失败：{error_text}',
-            self._competition_details_data,
-        )
-
-    def _on_translation_finished(self):
-        self._translation_worker = None
-        if self._pending_refresh:
-            self._pending_refresh = False
-            self.refresh_from_project()
-
     def refresh_from_project(self):
+        """全部由本地文件生成，不调用大模型，打开即显示。"""
         self._sync_watch_paths()
         tuning_result_path, competition_payload = self._resolve_result_source()
-        competition_details = self._competition_details(competition_payload)
-        self._competition_details_data = competition_details
-        if not tuning_result_path or not tuning_result_path.exists():
-            self._current_result_key = ''
-            self._current_summary_key = ''
-            self._translated_summary = ''
-            self._current_score = None
-            self._current_summary_text = ''
-            self._last_source_path = ''
-            self._render(None, '', '', '未找到 tuning_result.json', competition_details)
-            return
+        details = self._competition_details(competition_payload)
+        self._competition_details_data = details
+        project_dir = self._project_dir()
+        project_json = self._project_json_path()
+        project_json = Path(project_json) if project_json else None
 
-        try:
-            with open(tuning_result_path, 'r', encoding='utf-8') as f:
-                payload = json.load(f)
-        except Exception as exc:
-            self._render(None, f'读取失败：{exc}', str(tuning_result_path), f'读取 tuning_result.json 失败：{exc}', competition_details)
-            return
+        payload, read_error = {}, ''
+        if tuning_result_path is not None and tuning_result_path.exists():
+            try:
+                payload = self._read_json(tuning_result_path)
+            except Exception as exc:
+                read_error = f'读取 {tuning_result_path.name} 失败：{exc}'
 
-        final_evaluation = payload.get('final_evaluation') or {}
-        score_value = final_evaluation.get('overall_score')
-        summary_text = self._result_summary_text(payload)
-        details_key = json.dumps(competition_details, ensure_ascii=False, sort_keys=True, default=str)
-        summary_key = f'{tuning_result_path}:{details_key}:{summary_text}'
-        result_key = f'{tuning_result_path}:{score_value!r}:{summary_key}'
+        summary = None
+        if project_dir is not None:
+            try:
+                summary = rsum.build_summary(project_dir, project_json)
+            except Exception as exc:  # 摘要出错时退回到 tuning_result.json
+                read_error = read_error or f'生成结果摘要失败：{type(exc).__name__}: {exc}'
+        if summary is None:
+            final_eval = payload.get('final_evaluation') if isinstance(payload, dict) else None
+            if isinstance(final_eval, dict) and final_eval:
+                summary = rsum.build_summary_from_evaluation(final_eval, project_json)
 
-        self._last_source_path = str(tuning_result_path)
-        score_changed = score_value != self._current_score
-        summary_changed = summary_key != self._current_summary_key
-        if result_key == self._current_result_key:
-            return
-
-        self._current_result_key = result_key
-        self._current_score = score_value
-        self._current_summary_text = summary_text
-
-        if not summary_text:
-            self._current_summary_key = ''
-            self._translated_summary = ''
-            self._render(score_value, '', str(tuning_result_path), '结果摘要为空', competition_details)
-            return
-
-        if summary_changed:
-            self._current_summary_key = summary_key
-            self._translated_summary = ''
-            self._render(score_value, '正在整理结果摘要…', str(tuning_result_path), '正在翻译结果摘要', competition_details)
-            self._start_translation(summary_key, summary_text)
+        agent_source = tuning_result_path
+        if summary is not None and summary.best is not None:
+            best_path = rsum.best_tuning_result_path(summary.best)
+            if best_path is not None and best_path != tuning_result_path:
+                agent_source = best_path
+                try:
+                    agent_payload = self._read_json(best_path)
+                except Exception:
+                    agent_payload = payload
+            else:
+                agent_payload = payload
+            source = summary.best.iteration.folder
         else:
-            self._render(score_value, self._translated_summary, str(tuning_result_path), '综合评分已刷新' if score_changed else None, competition_details)
+            agent_payload = payload
+            source = tuning_result_path if tuning_result_path is not None and tuning_result_path.exists() else None
+        self._last_source_path = str(agent_source or '')
+        self._set_agent_original(rsum.agent_analysis_from_payload(agent_payload))
+
+        if summary is None:
+            self._render(None, '', source, None, details,
+                         read_error or ('还没有成功评价的迭代。' if source else ''))
+            return
+        self._render(summary.score, rsum.summary_html(summary, self._summary_colors()), source,
+                     summary.all_met, details)
+
+    # ── Agent 分析（折叠，展开时才翻译，译文缓存在 log/ui）────────────
+
+    def _set_agent_original(self, text):
+        text = (text or '').strip()
+        if not text:
+            self._agent_original = self._agent_digest = ''
+            self._agent_translation = ''
+            self.agent_card.hide()
+            return
+        self.agent_card.show()
+        digest = rsum.text_digest(text)
+        if digest == self._agent_digest:
+            return
+        self._agent_original, self._agent_digest = text, digest
+        self._agent_translation, self._agent_model, self._agent_error = '', '', ''
+        self._agent_show_original = False
+        project_dir = self._project_dir()
+        cached = rsum.cached_translation(project_dir, text) if project_dir is not None else None
+        if cached:
+            self._agent_translation = cached['text']
+            self._agent_model = str(cached.get('model') or '')
+        if self.agent_toggle.isChecked():
+            self._ensure_agent_translation()
+        self._update_agent_view()
+
+    def _on_agent_toggled(self, checked):
+        self.agent_toggle.setText(('▾ ' if checked else '▸ ') + 'Agent 分析')
+        if checked:
+            self._ensure_agent_translation()
+        self._update_agent_view()
+
+    def _agent_worker_running(self, digest=None):
+        worker = self._agent_worker
+        if worker is None or not worker.isRunning():
+            return False
+        return digest is None or worker.digest == digest
+
+    def _ensure_agent_translation(self):
+        if self._agent_translation or not self._agent_original or self._agent_worker_running():
+            return
+        self._agent_error = ''
+        worker = AgentAnalysisTranslator(self._agent_digest, self._agent_original, self)
+        worker.project_dir = self._project_dir()
+        try:
+            worker.model_hint = str(get_llm_settings(load_settings()).get('model') or '')
+        except Exception:
+            worker.model_hint = ''
+        worker.success.connect(self._on_agent_translated)
+        worker.failure.connect(self._on_agent_failed)
+        worker.finished.connect(self._on_agent_worker_finished)
+        self._agent_worker = worker
+        worker.start()
+
+    def _on_agent_translated(self, digest, text, model):
+        worker = self.sender()
+        project_dir = getattr(worker, 'project_dir', None)
+        original = getattr(worker, 'original', '')
+        if project_dir is not None and original:
+            try:
+                rsum.save_translation(project_dir, original, text, model)
+            except OSError:
+                pass
+        if digest != self._agent_digest:
+            return
+        self._agent_translation = text.strip()
+        self._agent_model = model
+        self._update_agent_view()
+
+    def _on_agent_failed(self, digest, error):
+        if digest != self._agent_digest:
+            return
+        self._agent_error = error
+        self._update_agent_view()
+
+    def _on_agent_worker_finished(self):
+        self._agent_worker = None
+        # 翻译期间原文变了（例如又完成了一次迭代）：展开状态下接着翻译新原文
+        if self.agent_toggle.isChecked() and not self._agent_translation and not self._agent_error:
+            self._ensure_agent_translation()
+        self._update_agent_view()
+
+    def _on_agent_switch(self):
+        self._agent_show_original = not self._agent_show_original
+        self._update_agent_view()
+
+    def _update_agent_view(self):
+        expanded = self.agent_toggle.isChecked()
+        self.agent_label.setVisible(expanded)
+        self.agent_switch_btn.setVisible(expanded and bool(self._agent_translation))
+        self.agent_status.setToolTip('')
+        if self._agent_translation:
+            self.agent_switch_btn.setText('查看译文' if self._agent_show_original else '查看原文')
+            body = self._agent_original if self._agent_show_original else self._agent_translation
+            status = f'译文 · {self._agent_model}' if self._agent_model else '译文'
+            if self._agent_show_original:
+                status = '英文原文'
+        elif self._agent_worker_running(self._agent_digest):
+            model = getattr(self._agent_worker, 'model_hint', '')
+            body = self._agent_original
+            status = f'正在用 {model} 翻译…' if model else '正在翻译…'
+        elif self._agent_error:
+            body = self._agent_original
+            short = self._agent_error if len(self._agent_error) <= 40 else self._agent_error[:40] + '…'
+            status = f'翻译失败：{short}（收起再展开可重试）'
+            self.agent_status.setToolTip(self._agent_error)
+        else:
+            body = self._agent_original
+            status = '英文原文'
+        if not expanded:
+            status = '已有译文' if self._agent_translation else '点击展开后翻译'
+        self.agent_status.setText(status)
+        self.agent_label.setText(body)

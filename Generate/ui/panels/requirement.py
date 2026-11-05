@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 import core.paths  # ensures repository roots are on sys.path
+from core import chat_record
 from core.metric_scope import append_metric_analysis_log, filter_metric_items, item_combo
 from styles.theme import (
     RADIUS_CARD,
@@ -221,15 +222,8 @@ class RequirementPanel(QWidget):
         project_folder = self._project_folder()
         if project_folder is None:
             return
-        record_path = project_folder / 'record.json'
         try:
-            data = {}
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data['requirement'] = self.chat_history
-            with open(record_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            chat_record.write_record_key(project_folder, 'requirement', self.chat_history)
         except Exception:
             pass
 
@@ -401,25 +395,12 @@ class RequirementPanel(QWidget):
         project_path = self._canonical_project_path(project_json)
         if project_path is None:
             return
-        record_path = project_path.parent / 'record.json'
         try:
-            data = {}
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    data = loaded
-            history = data.get('requirement')
-            if not isinstance(history, list):
-                history = []
-            history.append({
+            chat_record.append_entry(project_path.parent, {
                 'role': role,
                 'text': text,
                 'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate),
-            })
-            data['requirement'] = history
-            with open(record_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            }, key='requirement')
         except Exception:
             pass
 

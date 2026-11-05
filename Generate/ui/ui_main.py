@@ -748,17 +748,19 @@ class MainWindow(QMainWindow):
         for line in lines:
             if line.startswith(b'[detail] '):
                 # Error details (agent_core/reporting.py): debug panel only, the status line keeps the summary.
+                detail = '    ' + line[9:].decode('utf-8', errors='replace').rstrip()
                 task_project = getattr(process, '_motorai_project', None)
                 current_project = self.get_current_project_json_path()
-                if task_project and (not current_project
-                                     or Path(task_project).resolve() != Path(current_project).resolve()):
-                    continue
                 right_panel = self.right_panel()
                 if right_panel is None:
                     continue
                 try:
-                    right_panel.main_program_panel._append_debug(
-                        '    ' + line[9:].decode('utf-8', errors='replace').rstrip())
+                    if task_project and (not current_project
+                                         or Path(task_project).resolve() != Path(current_project).resolve()):
+                        # 后台项目：不显示，但写进该项目的对话记录，切回去时能看到
+                        right_panel.main_program_panel.append_chat_for_project('debug', detail, task_project)
+                        continue
+                    right_panel.main_program_panel._append_debug(detail)
                 except RuntimeError:
                     return
                 continue
@@ -769,13 +771,17 @@ class MainWindow(QMainWindow):
                 if match:
                     process._motorai_round = int(match.group(1))
                 task_project = getattr(process, '_motorai_project', None)
-                if task_project:
-                    current_project = self.get_current_project_json_path()
-                    if not current_project or Path(task_project).resolve() != Path(current_project).resolve():
-                        continue
                 right_panel = self.right_panel()
                 if right_panel is None:
                     continue
+                if task_project:
+                    current_project = self.get_current_project_json_path()
+                    if not current_project or Path(task_project).resolve() != Path(current_project).resolve():
+                        try:
+                            right_panel.main_program_panel.append_chat_for_project('debug', message, task_project)
+                        except RuntimeError:
+                            return
+                        continue
                 try:
                     right_panel.main_program_panel._append_debug(message)
                     right_panel.main_program_panel._set_status_text(f'状态：{message}')

@@ -85,6 +85,9 @@ class ChatBubbleWidget(QFrame):
         self._typing_enabled = bool(animate and self.role == 'assistant' and self.full_text)
         self._typing_index = 0
         self.raw_text = '' if self._typing_enabled else self.full_text
+        # 调试详情可延迟加载：重新打开项目时正文在展开时才从文件读取
+        self._lazy_loader = None
+        self._lazy_loaded = True
         self._typing_timer = QTimer(self)
         self._typing_timer.setTimerType(Qt.PreciseTimer)
         self._typing_timer.setInterval(TYPEWRITER_INTERVAL_MS)
@@ -285,18 +288,44 @@ class ChatBubbleWidget(QFrame):
         self.debug_toggle.clicked.connect(self._toggle_debug_body)
         layout.insertWidget(0, self.debug_toggle)
 
+    def set_lazy_loader(self, loader):
+        """正文在第一次展开时由 loader() 提供（用于从文件恢复的调试详情）。"""
+        self._lazy_loader = loader
+        self._lazy_loaded = loader is None
+
+    def _ensure_lazy_loaded(self):
+        if self._lazy_loaded or self._lazy_loader is None:
+            return
+        self._lazy_loaded = True
+        try:
+            text = str(self._lazy_loader() or '')
+        except Exception as exc:
+            text = f'（读取调试详情失败：{exc}）'
+        self.raw_text = text
+        self.full_text = text
+        self.body.setText(text)
+
     def _toggle_debug_body(self):
-        visible = not self.body.isVisible()
+        visible = self.body.isHidden()
+        if visible:
+            self._ensure_lazy_loaded()
         self.body.setVisible(visible)
         self.debug_toggle.setText('收起调试详情' if visible else '调试详情')
         stream = self.parent()
         while stream is not None and not hasattr(stream, '_scroll_to_bottom'):
             stream = stream.parent()
-        if stream is not None:
+        if stream is None:
+            return
+        if hasattr(stream, '_update_bubble_widths'):
+            stream._update_bubble_widths()
+        rows = getattr(stream, 'message_rows', [])
+        if rows and rows[-1][2] is self:
             stream._scroll_to_bottom()
 
     def append_text(self, text: str):
         next_text = text or ''
+        if not self._lazy_loaded:
+            return  # 尚未展开的历史气泡：新内容已追加进文件，展开时一并读出
         if not next_text:
             return
         self.raw_text = f'{self.raw_text}\n{next_text}' if self.raw_text else next_text
@@ -323,6 +352,16 @@ class ChatBubbleWidget(QFrame):
             body_available = max(1, min(available, target) - horizontal_padding)
             self.body.setFixedWidth(body_available)
             return max(1, min(available, target))
+
+        if self.role == 'debug':
+            toggle = getattr(self, 'debug_toggle', None)
+            if self.body.isHidden() and toggle is not None:
+                target = min(available, max(160, toggle.sizeHint().width() + horizontal_padding + 24))
+                self.body.setFixedWidth(max(1, target - horizontal_padding))
+                return max(1, target)
+            target = min(available, max(320, self._raw_text_width() + horizontal_padding + 8))
+            self.body.setFixedWidth(max(1, target - horizontal_padding))
+            return max(1, target)
 
         max_status_width = min(available, self._line_width(28) + horizontal_padding)
         target = min(max_status_width, max(160, self._raw_text_width() + horizontal_padding))
@@ -464,9 +503,9 @@ class ChatStreamWidget(QWidget):
                 widget.deleteLater()
         self.container_layout.setAlignment(Qt.AlignTop)
 
-    def append_message(self, role: str, text: str, animate: bool = False):
+    def append_message(self, role: str, text: str, animate: bool = False, lazy_loader=None):
         role = ChatBubbleWidget._normalize_role(role)
-        if role == 'debug' and self._append_to_last_debug(text):
+        if role == 'debug' and lazy_loader is None and self._append_to_last_debug(text):
             self.messages.append((role, text))
             self._update_bubble_widths()
             self._scroll_to_bottom()
@@ -489,6 +528,8 @@ class ChatStreamWidget(QWidget):
             text,
             animate=bool(animate and role == 'assistant'),
         )
+        if lazy_loader is not None and role == 'debug':
+            bubble.set_lazy_loader(lazy_loader)
         should_animate = bubble.is_typing()
 
         if role == 'user':
@@ -670,10 +711,11 @@ class ChatStreamWidget(QWidget):
             elif role == '__thinking__':
                 bubble.setFixedWidth(bubble.preferred_width(content_width))
             else:
+                limit = int(content_width * 0.94) if role == 'debug' else system_width
                 if hasattr(bubble, 'preferred_width'):
-                    bubble.setFixedWidth(min(system_width, bubble.preferred_width(content_width)))
+                    bubble.setFixedWidth(max(1, min(limit, bubble.preferred_width(content_width))))
                 else:
-                    bubble.setFixedWidth(system_width)
+                    bubble.setFixedWidth(limit)
 
 
 def call_ui_chat_model(user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:

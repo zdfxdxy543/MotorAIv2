@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 
 from core.paths import GENERATE_ROOT, MOTORAI_ROOT
+from core import chat_record
 from styles.theme import (
     RADIUS_CARD,
     current_theme,
@@ -26,6 +27,7 @@ from styles.theme import (
     surface_card_qss,
 )
 from widgets.chat import ChatInputEdit, ChatStreamWidget, ChatWorker, CancellableWorker, call_ui_chat_model
+from panels.load_curve import CurveCanvas
 from workflow.agent_flow import (
     ACTION_ANSWER_QUESTION,
     ACTION_CLARIFY,
@@ -531,6 +533,9 @@ class MainProgramPanel(QWidget):
         self._load_curve_card_count = 0
         self._auto_tuning_started = False
         self._auto_tuning_confirm_pending = False
+        # 当前可编辑的负载曲线卡片、启动调优确认卡片在 chat_history 中对应的记录
+        self._live_load_curve_entry = None
+        self._tuning_confirm_entry = None
         
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
@@ -836,11 +841,23 @@ class MainProgramPanel(QWidget):
             self._load_curve_card_count += 1
             key = f'load_curve_{self._load_curve_card_count}'
         self._append_workflow_widget(key, card)
+        entry = chat_record.load_curve_entry()
+        self._live_load_curve_entry = entry
+        self.chat_history.append(entry)
+        self._save_chat_record()
 
     def show_tuning_entry_card(self, announce: bool = True):
         self._auto_start_tuning_if_ready(force=False, announce=announce)
 
     def _on_load_curve_saved(self):
+        entry = self._live_load_curve_entry
+        if entry is None or not any(item is entry for item in self.chat_history):
+            entry = chat_record.load_curve_entry()
+            self._live_load_curve_entry = entry
+            self.chat_history.append(entry)
+        if self.load_curve_panel is not None and hasattr(self.load_curve_panel, 'collect_points'):
+            chat_record.set_load_curve_points(entry, self.load_curve_panel.collect_points())
+        self._save_chat_record()
         self._append_success('负载曲线已保存。请在下方输入详细的指标需求；如果还想重画负载曲线，也可以直接告诉我。')
         self._set_metric_input_mode()
         if self._has_metrics_ready():
@@ -972,14 +989,32 @@ class MainProgramPanel(QWidget):
             return
         if role == 'assistant':
             self.chat_view.hide_thinking()
+        rows_before = len(self.chat_view.message_rows)
         self.chat_view.append_message(role, text, animate=(role == 'assistant'))
-        if role != 'debug':
-            self.chat_history.append({
-                'role': role,
-                'text': text,
-                'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate)
-            })
+        if role == 'debug':
+            # 连续的调试内容会并进同一个气泡；记录跟着气泡走：并入时追加到该气泡的文件
+            self._record_debug(text, merged=len(self.chat_view.message_rows) == rows_before)
+            return
+        self.chat_history.append({
+            'role': role,
+            'text': text,
+            'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate)
+        })
+        self._save_chat_record()
+
+    def _record_debug(self, text: str, merged: bool):
+        project_folder = self._project_folder()
+        if project_folder is None:
+            return
+        try:
+            last = self.chat_history[-1] if self.chat_history else None
+            if merged and chat_record.is_debug_entry(last):
+                chat_record.append_debug_text(project_folder, last, text)
+                return
+            self.chat_history.append(chat_record.new_debug_entry(project_folder, text))
             self._save_chat_record()
+        except OSError:
+            pass
 
     def append_chat_for_project(self, role: str, text: str, project_json):
         previous = self._callback_project_json_path
@@ -1046,7 +1081,13 @@ class MainProgramPanel(QWidget):
         self._pending_route_text = text
         self._set_progress('正在判断对话意图...')
         self.send_btn.setEnabled(False)
-        self.route_worker = FlowRouteWorker(text, self._flow_state(), list(self.chat_history), self)
+        # 路由只看对话文字；调试详情和卡片记录不占最近 8 条的位置
+        router_history = [
+            item for item in self.chat_history
+            if isinstance(item, dict) and not chat_record.is_debug_entry(item)
+            and item.get('kind') not in ('load_curve', 'tuning_confirm')
+        ]
+        self.route_worker = FlowRouteWorker(text, self._flow_state(), router_history, self)
         self._bind_worker_to_project(self.route_worker)
         self.route_worker.routed.connect(self._on_route_success)
         self.route_worker.failure.connect(self._on_route_failure)
@@ -1480,30 +1521,18 @@ class MainProgramPanel(QWidget):
             self._callback_project_json_path = previous
 
     def _append_chat_to_project_record(self, project_json, role: str, text: str):
-        if role == 'debug':
-            return
         project_path = self._canonical_project_path(project_json)
         if project_path is None:
             return
-        record_path = project_path.parent / 'record.json'
         try:
-            data = {}
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    data = loaded
-            history = data.get('main_program')
-            if not isinstance(history, list):
-                history = []
-            history.append({
+            if role == 'debug':
+                chat_record.append_debug_for_project(project_path.parent, text)
+                return
+            chat_record.append_entry(project_path.parent, {
                 'role': role,
                 'text': text,
                 'timestamp': QDateTime.currentDateTime().toString(Qt.ISODate),
             })
-            data['main_program'] = history
-            with open(record_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
@@ -1677,14 +1706,68 @@ class MainProgramPanel(QWidget):
             on_cancel=self._cancel_auto_tuning_start,
         )
         self.chat_view.append_widget(card, width_ratio=0.78)
+        self._tuning_confirm_entry = chat_record.tuning_confirm_entry()
+        self.chat_history.append(self._tuning_confirm_entry)
+        self._save_chat_record()
         self._set_status_text('状态：等待确认是否启动调优')
+
+    def _set_tuning_confirm_status(self, status: str):
+        entry = self._tuning_confirm_entry
+        if entry is not None and any(item is entry for item in self.chat_history):
+            entry['status'] = status
+            self._save_chat_record()
+        self._tuning_confirm_entry = None
+
+    def _append_tuning_confirm_snapshot(self, entry: dict):
+        """历史中的启动调优确认卡片：只显示当时的选择，按钮不可用。"""
+        card = IntentConfirmCard(
+            intent_title='启动自动调优',
+            summary='控制程序、负载曲线和需求指标已准备好。是否现在启动 Optimize Agent？',
+            confirm_label='启动调优',
+            alternative_label='',
+            on_confirm=None,
+            on_alternative=None,
+            on_cancel=None,
+        )
+        status = str(entry.get('status') or 'pending')
+        card.set_resolved({'confirmed': '已选择：启动调优', 'cancelled': '已取消'}.get(status, '当时未确认'))
+        self.chat_view.append_widget(card, width_ratio=0.78)
+
+    def _append_load_curve_snapshot(self, entry: dict):
+        """历史中的负载曲线卡片：显示保存时的曲线（只读），可以重新打开编辑器。"""
+        points = chat_record.load_curve_points(entry)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(8)
+        if points:
+            canvas = CurveCanvas()
+            canvas.setMinimumHeight(220)
+            canvas.set_curve(points, title='负载曲线', x_label='转速', y_label='转矩')
+            body_layout.addWidget(canvas)
+            saved_at = str(entry.get('saved_at') or '').replace('T', ' ')
+            subtitle = f'当时保存的 {len(points)} 个点' + (f'（{saved_at}）' if saved_at else '') + '。'
+        else:
+            subtitle = '当时没有保存负载曲线。'
+        row = QHBoxLayout()
+        row.addStretch()
+        edit_btn = QPushButton('编辑当前负载曲线')
+        edit_btn.setObjectName('secondaryActionButton')
+        edit_btn.setStyleSheet(secondary_button_qss())
+        edit_btn.clicked.connect(lambda: self.show_load_curve_card(announce=False, force=True))
+        row.addWidget(edit_btn)
+        body_layout.addLayout(row)
+        card = self._make_flow_card('负载曲线（历史快照）', subtitle, body)
+        self.chat_view.append_widget(card, width_ratio=0.94)
 
     def _confirm_auto_tuning_start(self):
         self._auto_tuning_confirm_pending = False
+        self._set_tuning_confirm_status('confirmed')
         self._auto_start_tuning_if_ready(force=True, announce=True, confirmed=True)
 
     def _cancel_auto_tuning_start(self):
         self._auto_tuning_confirm_pending = False
+        self._set_tuning_confirm_status('cancelled')
         self._append_notice('已暂缓启动调优。准备好后可以输入“启动调优”。')
         self._set_status_text('状态：调优已暂缓')
 
@@ -2080,15 +2163,8 @@ class MainProgramPanel(QWidget):
         project_folder = self._project_folder()
         if project_folder is None:
             return
-        record_path = project_folder / 'record.json'
         try:
-            data = {}
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data['main_program'] = self.chat_history
-            with open(record_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            chat_record.write_record_key(project_folder, 'main_program', self.chat_history)
         except Exception:
             pass
 
@@ -2104,6 +2180,8 @@ class MainProgramPanel(QWidget):
         self._workflow_steps.clear()
         self._load_curve_card_count = 0
         self._auto_tuning_confirm_pending = False
+        self._live_load_curve_entry = None
+        self._tuning_confirm_entry = None
 
         project_folder = self._project_folder()
         if project_folder is None:
@@ -2127,6 +2205,21 @@ class MainProgramPanel(QWidget):
                         history_item=item,
                     )
                     continue
+                if chat_record.is_debug_entry(item):
+                    self.chat_view.append_message(
+                        'debug', '',
+                        lazy_loader=lambda entry=item, folder=project_folder:
+                            chat_record.read_debug_text(folder, entry),
+                    )
+                    continue
+                if item.get('kind') == 'load_curve':
+                    self._append_load_curve_snapshot(item)
+                    continue
+                if item.get('kind') == 'tuning_confirm':
+                    self._append_tuning_confirm_snapshot(item)
+                    continue
+                if item.get('kind') or item.get('role') == 'debug':
+                    continue  # 未知或损坏的卡片记录：跳过，不当作文字显示
                 self.chat_view.append_message(
                     item.get('role', 'system'),
                     item.get('text', ''),
